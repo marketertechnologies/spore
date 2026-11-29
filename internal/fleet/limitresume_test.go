@@ -33,6 +33,20 @@ const (
 		"   2. No, exit\n\n" +
 		" Enter to confirm · Esc to exit"
 
+	limitMenuBareScreen = "● Working on it\n" +
+		"  ⎿  You've hit your limit · resets 1am (UTC)\n\n" +
+		"────────────────────────────────\n" +
+		" What do you want to do?\n\n" +
+		" ❯ 1. Stop and wait\n" +
+		"   2. Upgrade your plan\n"
+
+	rateLimitQuestionScreen = "● I need a decision about the client.\n\n" +
+		"────────────────────────────────\n" +
+		" Which rate limit should the client use?\n\n" +
+		" ❯ 1. 10 per second (the API limit)\n" +
+		"   2. 5 per second\n\n" +
+		" Enter to select · Esc to cancel"
+
 	askQuestionScreen = "❯ pick a db\n\n● I need a decision.\n\n" +
 		"────────────────────────────────\n" +
 		" Which database should we use?\n\n" +
@@ -53,6 +67,10 @@ func TestInputDetectionRejectsMenus(t *testing.T) {
 		{"trust prompt", trustPromptScreen, false, true, false},
 		{"AskUserQuestion", askQuestionScreen, false, true, false},
 		{"option on the line below", "─────\n Pick\n ❯ Yes\n   2. No\n", false, true, false},
+		{"limit menu, bare options under the banner", limitMenuBareScreen, false, true, true},
+		{"question about a rate limit", rateLimitQuestionScreen, false, true, false},
+		{"question after the model mentioned a limit", "● The file is over the size limit; it resets nothing.\n\n" +
+			"────────\n Which option?\n\n ❯ 1. Split it\n   2. Leave it\n", false, true, false},
 	}
 	for _, c := range cases {
 		if got := hasInputPrompt(c.screen); got != c.input {
@@ -286,5 +304,62 @@ func TestCheckRoleStall_ReportsLimitWaitOnce(t *testing.T) {
 	}
 	if n := len(envBodies(t, inbox)); n != 1 {
 		t.Errorf("notices after reset = %d, want 1", n)
+	}
+}
+
+// A woken pane that hits the limit again re-arms the schedule through
+// its StopFailure while the tick is still waking the others; the tick
+// must not delete or overwrite that newer schedule.
+func TestResumeLimitedPanes_KeepsScheduleRearmedMidTick(t *testing.T) {
+	for name, banner := range map[string]string{
+		"same reset": "You've hit your limit · resets 1am (UTC)",
+		"no reset":   "API Error: Server is temporarily limiting requests",
+	} {
+		t.Run(name, func(t *testing.T) {
+			root, s, now := limitFixture(t)
+			*now = time.Date(2026, 11, 29, 1, 6, 0, 0, time.UTC)
+			inner := resumeSend
+			resumeSend = func(target, msg string) (bool, error) {
+				ok, err := inner(target, msg)
+				if target == "%1" {
+					if _, err := hooks.ScheduleLimitResume("lp", banner, *now); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return ok, err
+			}
+			resumeLimitedPanes(root)
+			if len(s.sent) != 2 {
+				t.Fatalf("sent %v", s.sent)
+			}
+			sched, ok := hooks.LoadLimitResume("lp")
+			if !ok || !sched.FireAt.Equal(now.Add(hooks.LimitRetryEvery)) || sched.Retries != 1 {
+				t.Fatalf("schedule after tick = %+v %v; want the re-armed retry", sched, ok)
+			}
+			evs := firedEvents(t)
+			if len(evs) != 1 || !strings.Contains(evs[0].Detail, "re-armed") {
+				t.Errorf("fired events = %+v", evs)
+			}
+		})
+	}
+}
+
+func TestResumeLimitedPanes_GivesUpPastRetryCapWithoutWaking(t *testing.T) {
+	root, s, now := limitFixture(t)
+	sched, _ := hooks.LoadLimitResume("lp")
+	sched.Retries = hooks.LimitRetryMax
+	if err := hooks.SaveLimitResume("lp", sched); err != nil {
+		t.Fatal(err)
+	}
+	*now = sched.FireAt
+	resumeLimitedPanes(root)
+	if len(s.keys)+len(s.sent) != 0 {
+		t.Errorf("woke past the cap: keys %v sent %v", s.keys, s.sent)
+	}
+	if _, ok := hooks.LoadLimitResume("lp"); ok {
+		t.Error("schedule kept past the cap")
+	}
+	if evs := firedEvents(t); len(evs) != 1 || evs[0].Detail != "gave up" {
+		t.Errorf("fired events = %+v", evs)
 	}
 }

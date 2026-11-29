@@ -512,24 +512,63 @@ func menuOnScreen(pane string) bool {
 	return prompt != -1 && isMenuOption(lines, prompt)
 }
 
-// limitMenuWindow is how many lines above the highlighted option are
-// searched for the usage-limit wording.
+// limitMenuWindow bounds the search, in lines, for the menu block's
+// framing rule above the highlighted option and for the banner above
+// that rule.
 const limitMenuWindow = 15
 
+// limitMenuHeader is the question Claude Code's usage-limit menu asks.
+const limitMenuHeader = "what do you want to do"
+
 // limitMenuShowing reports whether the capture ends on Claude Code's
-// usage-limit menu ("What do you want to do?" with numbered options
-// such as "Stop and wait for limit to reset"): a selection menu with
-// "limit" in it or in the lines just above it.
+// usage-limit menu: a selection menu whose block (from the rule line
+// framing it down to the end of the options) asks "What do you want
+// to do?" and either names the limit in an option ("Stop and wait for
+// limit to reset") or sits right under the limit banner. Only the
+// block and the few lines above its rule count, so a question dialog
+// that merely mentions a limit, or a transcript that does, is not
+// taken for it.
 func limitMenuShowing(pane string) bool {
 	lines := strings.Split(pane, "\n")
 	prompt := lastPromptLine(lines)
 	if prompt == -1 || !isMenuOption(lines, prompt) {
 		return false
 	}
-	start := max(prompt-limitMenuWindow, 0)
-	end := min(prompt+limitMenuWindow, len(lines))
-	text := strings.ToLower(strings.Join(lines[start:end], "\n"))
-	return strings.Contains(text, "limit")
+	rule := -1
+	for i := prompt - 1; i >= max(prompt-limitMenuWindow, 0); i-- {
+		if isRuleLine(lines[i]) {
+			rule = i
+			break
+		}
+	}
+	if rule == -1 {
+		return false
+	}
+	end := len(lines)
+	for i := prompt + 1; i < len(lines); i++ {
+		if isRuleLine(lines[i]) {
+			end = i
+			break
+		}
+	}
+	block := strings.ToLower(strings.Join(lines[rule+1:end], "\n"))
+	if !strings.Contains(block, limitMenuHeader) {
+		return false
+	}
+	for _, l := range lines[rule+1 : end] {
+		if menuOptionRe.MatchString(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(l), string(inputPromptRune)))) &&
+			strings.Contains(strings.ToLower(l), "limit") {
+			return true
+		}
+	}
+	var banner []string
+	for i := rule - 1; i >= max(rule-limitMenuWindow, 0) && len(banner) < 3; i-- {
+		if t := strings.TrimSpace(lines[i]); t != "" {
+			banner = append(banner, strings.ToLower(t))
+		}
+	}
+	above := strings.Join(banner, "\n")
+	return strings.Contains(above, "limit") && strings.Contains(above, "reset")
 }
 
 // isRuleLine reports whether the line is a full-width horizontal rule:

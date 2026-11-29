@@ -169,3 +169,44 @@ func TestLimitJitterBounds(t *testing.T) {
 		}
 	}
 }
+
+// A pane re-stopping after its resume came due arms a fresh retry,
+// even for the same reset text, instead of keeping the spent schedule.
+func TestScheduleLimitResume_DueScheduleArmsFreshRetry(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("SPORE_COORDINATOR_STATE_DIR", t.TempDir())
+	stubJitter(t, 3*time.Minute)
+	now := time.Date(2026, 11, 29, 0, 30, 0, 0, time.UTC)
+	first, err := ScheduleLimitResume("proj", "resets 1am (UTC)", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	later := first.FireAt.Add(time.Minute)
+	again, err := ScheduleLimitResume("proj", "resets 1am (UTC)", later)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !again.FireAt.Equal(later.Add(LimitRetryEvery)) || again.Retries != 1 || again.Scheduled.Equal(first.Scheduled) {
+		t.Errorf("re-stop after due = %+v; want a fresh retry", again)
+	}
+}
+
+func TestReplaceLimitResume_OnlyReplacesWhatWasLoaded(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("SPORE_COORDINATOR_STATE_DIR", t.TempDir())
+	now := time.Date(2026, 11, 29, 0, 30, 0, 0, time.UTC)
+	loaded, _ := ScheduleLimitResume("proj", "no time", now)
+	newer, _ := ScheduleLimitResume("proj", "no time", loaded.FireAt.Add(time.Second))
+	if ok, err := ReplaceLimitResume("proj", loaded, nil); ok || err != nil {
+		t.Fatalf("replace of a stale load = %v %v", ok, err)
+	}
+	if cur, ok := LoadLimitResume("proj"); !ok || !cur.Scheduled.Equal(newer.Scheduled) {
+		t.Fatalf("newer schedule lost: %+v %v", cur, ok)
+	}
+	if ok, _ := ReplaceLimitResume("proj", newer, nil); !ok {
+		t.Fatal("replace of the current load refused")
+	}
+	if _, ok := LoadLimitResume("proj"); ok {
+		t.Error("not cleared")
+	}
+}

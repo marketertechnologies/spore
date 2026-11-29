@@ -125,6 +125,14 @@ func resumeLimitedPanes(projectRoot string) {
 	if !ok || now.Before(s.FireAt) {
 		return
 	}
+	if s.Retries >= hooks.LimitRetryMax {
+		if ok, _ := hooks.ReplaceLimitResume(project, s, nil); ok {
+			giveUpLimitResume(projectRoot, "panes re-stopped after every resume")
+			task.RecordEvent(projectRoot, events.Event{Kind: events.LimitResumeFired, Detail: "gave up",
+				Fields: map[string]string{"retries": strconv.Itoa(s.Retries)}})
+		}
+		return
+	}
 	var resumed, failed []string
 	for _, t := range limitTargets(project) {
 		menu, ok, err := resumePane(t.target)
@@ -155,22 +163,34 @@ func resumeLimitedPanes(projectRoot string) {
 		fields["reset"] = s.ResetAt.UTC().Format(time.RFC3339)
 	}
 	detail := "resumed"
+	var next *hooks.LimitResume
 	switch {
 	case len(failed) == 0:
-		_ = hooks.ClearLimitResume(project)
 	case s.Retries+1 >= hooks.LimitRetryMax:
-		_ = hooks.ClearLimitResume(project)
 		detail = "gave up"
-		notifyRoleLoop(projectRoot, fmt.Sprintf("usage-limit resume gave up after %d tries; still stopped: %s. Run `spore fleet nudge` once the limit clears.",
-			hooks.LimitRetryMax, strings.Join(failed, ", ")))
 	default:
-		s.Retries++
-		s.FireAt = now.Add(hooks.LimitRetryEvery)
-		_ = hooks.SaveLimitResume(project, s)
+		n := s
+		n.Retries++
+		n.FireAt = now.Add(hooks.LimitRetryEvery)
+		next = &n
 		detail = "retry"
-		fields["next"] = s.FireAt.UTC().Format(time.RFC3339)
+		fields["next"] = n.FireAt.UTC().Format(time.RFC3339)
+	}
+	replaced, err := hooks.ReplaceLimitResume(project, s, next)
+	switch {
+	case err != nil:
+		fields["err"] = err.Error()
+	case !replaced:
+		detail += "; re-armed by a re-stopped pane"
+	case detail == "gave up":
+		giveUpLimitResume(projectRoot, "still stopped: "+strings.Join(failed, ", "))
 	}
 	task.RecordEvent(projectRoot, events.Event{Kind: events.LimitResumeFired, Detail: detail, Fields: fields})
+}
+
+func giveUpLimitResume(projectRoot, why string) {
+	notifyRoleLoop(projectRoot, fmt.Sprintf("usage-limit resume gave up after %d tries; %s. Run `spore fleet nudge` once the limit clears.",
+		hooks.LimitRetryMax, why))
 }
 
 // paneResetTime is when the usage limit that stopped a pane resets:

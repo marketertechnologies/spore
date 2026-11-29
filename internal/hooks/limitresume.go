@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	// A reset banner names an IANA zone ("resets 1am (Europe/Oslo)");
@@ -193,17 +194,49 @@ func ClearLimitResume(project string) error {
 	return nil
 }
 
+// lockLimitResume serialises every read-modify-write of project's
+// schedule: the StopFailure hook of a pane woken by the reconcile tick
+// re-arms it while that tick is still running.
+func lockLimitResume(project string) (func(), error) {
+	path, err := limitResumePath(project)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
+}
+
 // ScheduleLimitResume records that project's panes stopped on a usage
 // limit whose banner reads text, and returns the resume it set. Every
-// stopped pane reports the same incident, so a pending resume for the
-// same reset time (or, for an unparsed banner, any pending resume) is
-// kept as is: re-jittering it on each report would push it later.
+// stopped pane reports the same incident, so a pending resume still
+// ahead for the same reset time (or, for an unparsed banner, any
+// resume still ahead) is kept as is: re-jittering it on each report
+// would push it later. A report after the pending resume came due is a
+// pane that re-stopped after being woken: it arms a fresh retry,
+// counted against LimitRetryMax.
 func ScheduleLimitResume(project, text string, now time.Time) (LimitResume, error) {
+	unlock, err := lockLimitResume(project)
+	if err != nil {
+		return LimitResume{}, err
+	}
+	defer unlock()
 	reset, ok := ParseResetTime(text, now)
-	if cur, has := LoadLimitResume(project); has {
-		if (ok && cur.ResetAt.Equal(reset)) || (!ok && cur.FireAt.After(now)) {
-			return cur, nil
-		}
+	cur, has := LoadLimitResume(project)
+	if has && cur.FireAt.After(now) && (!ok || cur.ResetAt.Equal(reset)) {
+		return cur, nil
 	}
 	s := LimitResume{Scheduled: now}
 	source := "retry"
@@ -211,8 +244,13 @@ func ScheduleLimitResume(project, text string, now time.Time) (LimitResume, erro
 		s.ResetAt = reset
 		s.FireAt = reset.Add(limitJitter())
 		source = "reset"
-	} else {
+	}
+	if !s.FireAt.After(now) {
 		s.FireAt = now.Add(LimitRetryEvery)
+		source = "retry"
+		if has {
+			s.Retries = cur.Retries + 1
+		}
 	}
 	if err := SaveLimitResume(project, s); err != nil {
 		return s, err
@@ -221,8 +259,30 @@ func ScheduleLimitResume(project, text string, now time.Time) (LimitResume, erro
 	if ok {
 		fields["reset"] = reset.UTC().Format(time.RFC3339)
 	}
+	if s.Retries > 0 {
+		fields["retries"] = strconv.Itoa(s.Retries)
+	}
 	events.Record(project, events.Event{Kind: events.LimitResumeSched, Detail: source, Fields: fields})
 	return s, nil
+}
+
+// ReplaceLimitResume swaps project's schedule for next (nil clears it),
+// but only while the file still holds the schedule the caller loaded
+// (same Scheduled stamp). false means a StopFailure re-armed it
+// meanwhile, and that newer schedule is kept.
+func ReplaceLimitResume(project string, loaded LimitResume, next *LimitResume) (bool, error) {
+	unlock, err := lockLimitResume(project)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	if cur, has := LoadLimitResume(project); has && !cur.Scheduled.Equal(loaded.Scheduled) {
+		return false, nil
+	}
+	if next == nil {
+		return true, ClearLimitResume(project)
+	}
+	return true, SaveLimitResume(project, *next)
 }
 
 // FormatResumeTime renders t for operator text in the host's zone.
