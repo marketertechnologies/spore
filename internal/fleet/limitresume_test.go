@@ -40,6 +40,20 @@ const (
 		" ❯ 1. Stop and wait\n" +
 		"   2. Upgrade your plan\n"
 
+	// The limit menu drawn with no rule framing it.
+	limitMenuNoRuleScreen = "❯ fix the tests\n\n● Working on it\n" +
+		"  ⎿  You've hit your limit · resets 1am (UTC)\n\n" +
+		" What do you want to do?\n\n" +
+		" ❯ 1. Stop and wait for limit to reset\n" +
+		"   2. Request more\n\n" +
+		" Enter to confirm · Esc to cancel"
+
+	limitMenuNoRuleBareScreen = "● Working on it\n" +
+		"  ⎿  You've hit your limit · resets 1am (UTC)\n" +
+		" What do you want to do?\n" +
+		" ❯ 1. Stop and wait\n" +
+		"   2. Upgrade your plan\n"
+
 	rateLimitQuestionScreen = "● I need a decision about the client.\n\n" +
 		"────────────────────────────────\n" +
 		" Which rate limit should the client use?\n\n" +
@@ -69,6 +83,12 @@ func TestInputDetectionRejectsMenus(t *testing.T) {
 		{"option on the line below", "─────\n Pick\n ❯ Yes\n   2. No\n", false, true, false},
 		{"limit menu, bare options under the banner", limitMenuBareScreen, false, true, true},
 		{"question about a rate limit", rateLimitQuestionScreen, false, true, false},
+		{"limit menu with no rule", limitMenuNoRuleScreen, false, true, true},
+		{"limit menu with no rule, bare options under the banner", limitMenuNoRuleBareScreen, false, true, true},
+		{"no rule, question about a rate limit", strings.ReplaceAll(rateLimitQuestionScreen, "────────────────────────────────\n", ""), false, true, false},
+		{"no rule, header with no limit option or banner", "● Done.\n\n What do you want to do?\n\n ❯ 1. Keep going\n   2. Stop\n", false, true, false},
+		{"no rule, banner beyond the window", "  ⎿  You've hit your limit · resets 1am (UTC)\n" + strings.Repeat("● line\n", limitMenuWindow) +
+			" What do you want to do?\n ❯ 1. Stop and wait\n   2. Upgrade your plan\n", false, true, false},
 		{"question after the model mentioned a limit", "● The file is over the size limit; it resets nothing.\n\n" +
 			"────────\n Which option?\n\n ❯ 1. Split it\n   2. Leave it\n", false, true, false},
 	}
@@ -89,17 +109,19 @@ func TestInputDetectionRejectsMenus(t *testing.T) {
 }
 
 func TestResumePane_DismissesLimitMenuThenWakes(t *testing.T) {
-	s := &nudgeStub{
-		screens:     map[string]string{"t": limitMenuScreen},
-		afterEscape: map[string]string{"t": inputBoxScreen},
-	}
-	stubResumeSeams(t, s)
-	menu, ok, err := resumePane("t")
-	if err != nil || !ok || !menu {
-		t.Fatalf("resumePane = %v %v %v", menu, ok, err)
-	}
-	if strings.Join(s.keys, ",") != "t: Escape" || len(s.sent) != 1 {
-		t.Errorf("keys %v sent %v; want one Escape then the wake", s.keys, s.sent)
+	for name, screen := range map[string]string{"ruled": limitMenuScreen, "no rule": limitMenuNoRuleScreen} {
+		s := &nudgeStub{
+			screens:     map[string]string{"t": screen},
+			afterEscape: map[string]string{"t": inputBoxScreen},
+		}
+		stubResumeSeams(t, s)
+		menu, ok, err := resumePane("t")
+		if err != nil || !ok || !menu {
+			t.Fatalf("%s: resumePane = %v %v %v", name, menu, ok, err)
+		}
+		if strings.Join(s.keys, ",") != "t: Escape" || len(s.sent) != 1 {
+			t.Errorf("%s: keys %v sent %v; want one Escape then the wake", name, s.keys, s.sent)
+		}
 	}
 }
 

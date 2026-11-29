@@ -512,36 +512,46 @@ func menuOnScreen(pane string) bool {
 	return prompt != -1 && isMenuOption(lines, prompt)
 }
 
-// limitMenuWindow bounds the search, in lines, for the menu block's
-// framing rule above the highlighted option and for the banner above
-// that rule.
+// limitMenuWindow bounds the search, in lines above the highlighted
+// option, for the menu block's start (its framing rule, or its header
+// when no rule is drawn) and for the banner above the block.
 const limitMenuWindow = 15
 
 // limitMenuHeader is the question Claude Code's usage-limit menu asks.
 const limitMenuHeader = "what do you want to do"
 
 // limitMenuShowing reports whether the capture ends on Claude Code's
-// usage-limit menu: a selection menu whose block (from the rule line
-// framing it down to the end of the options) asks "What do you want
-// to do?" and either names the limit in an option ("Stop and wait for
-// limit to reset") or sits right under the limit banner. Only the
-// block and the few lines above its rule count, so a question dialog
-// that merely mentions a limit, or a transcript that does, is not
-// taken for it.
+// usage-limit menu: a selection menu whose block asks "What do you
+// want to do?" and either names the limit in an option ("Stop and wait
+// for limit to reset") or sits right under the limit banner. The block
+// starts after the rule line framing it or, when no rule is drawn
+// within limitMenuWindow, at the header line. Only the block and the
+// few lines above it count, so a question dialog that merely mentions
+// a limit, or a transcript that does, is not taken for it.
 func limitMenuShowing(pane string) bool {
 	lines := strings.Split(pane, "\n")
 	prompt := lastPromptLine(lines)
 	if prompt == -1 || !isMenuOption(lines, prompt) {
 		return false
 	}
-	rule := -1
-	for i := prompt - 1; i >= max(prompt-limitMenuWindow, 0); i-- {
+	floor := max(prompt-limitMenuWindow, 0)
+	start := -1
+	for i := prompt - 1; i >= floor; i-- {
 		if isRuleLine(lines[i]) {
-			rule = i
+			start = i + 1
+			floor = max(i-limitMenuWindow, 0)
 			break
 		}
 	}
-	if rule == -1 {
+	if start == -1 {
+		for i := prompt - 1; i >= floor; i-- {
+			if strings.Contains(strings.ToLower(lines[i]), limitMenuHeader) {
+				start = i
+				break
+			}
+		}
+	}
+	if start == -1 {
 		return false
 	}
 	end := len(lines)
@@ -551,19 +561,19 @@ func limitMenuShowing(pane string) bool {
 			break
 		}
 	}
-	block := strings.ToLower(strings.Join(lines[rule+1:end], "\n"))
+	block := strings.ToLower(strings.Join(lines[start:end], "\n"))
 	if !strings.Contains(block, limitMenuHeader) {
 		return false
 	}
-	for _, l := range lines[rule+1 : end] {
+	for _, l := range lines[start:end] {
 		if menuOptionRe.MatchString(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(l), string(inputPromptRune)))) &&
 			strings.Contains(strings.ToLower(l), "limit") {
 			return true
 		}
 	}
 	var banner []string
-	for i := rule - 1; i >= max(rule-limitMenuWindow, 0) && len(banner) < 3; i-- {
-		if t := strings.TrimSpace(lines[i]); t != "" {
+	for i := start - 1; i >= floor && len(banner) < 3; i-- {
+		if t := strings.TrimSpace(lines[i]); t != "" && !isRuleLine(t) {
 			banner = append(banner, strings.ToLower(t))
 		}
 	}
