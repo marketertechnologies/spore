@@ -85,6 +85,8 @@ func TestInputDetectionRejectsMenus(t *testing.T) {
 		{"question about a rate limit", rateLimitQuestionScreen, false, true, false},
 		{"limit menu with no rule", limitMenuNoRuleScreen, false, true, true},
 		{"limit menu with no rule, bare options under the banner", limitMenuNoRuleBareScreen, false, true, true},
+		{"no rule, transcript rule above the banner", "● Done\n────────\n● Working on it\n" +
+			"  ⎿  You've hit your limit · resets 1am (UTC)\n What do you want to do?\n ❯ 1. Stop and wait\n   2. Upgrade your plan\n", false, true, true},
 		{"no rule, question about a rate limit", strings.ReplaceAll(rateLimitQuestionScreen, "────────────────────────────────\n", ""), false, true, false},
 		{"no rule, header with no limit option or banner", "● Done.\n\n What do you want to do?\n\n ❯ 1. Keep going\n   2. Stop\n", false, true, false},
 		{"no rule, banner beyond the window", "  ⎿  You've hit your limit · resets 1am (UTC)\n" + strings.Repeat("● line\n", limitMenuWindow) +
