@@ -135,7 +135,7 @@ func loginCheck() (loggedOut bool, warning string) {
 		return false, ""
 	}
 	if !st.LoggedIn && nudgeCredentials() == credsUnreadable {
-		return false, "login state unknown: the claude credentials file is not readable from here (sandboxed shell?); nudging anyway"
+		return false, "login state unknown: the claude credentials file is not readable from here (sandboxed shell?); the nudge goes ahead, so if the panes fail again, run /login and nudge from an unsandboxed shell"
 	}
 	return !st.LoggedIn || st.expired(time.Now()), ""
 }

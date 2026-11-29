@@ -224,6 +224,22 @@ func TestNudge_DryRunNeverRefuses(t *testing.T) {
 	}
 }
 
+func TestNudge_DryRunUnreadableCredentialsWarnsOnce(t *testing.T) {
+	s := &nudgeStub{panes: map[string]string{"%1": "spore/p/w1"}, loggedOut: true, creds: credsUnreadable}
+	stubNudge(t, s)
+	record(t, "%1", "spore/p/w1")
+	res, err := Nudge(true)
+	if err != nil {
+		t.Fatalf("dry run refused: %v", err)
+	}
+	if len(res.Nudged) != 1 || len(s.sent) != 0 {
+		t.Errorf("dry run: %+v sent=%v", res, s.sent)
+	}
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "unknown") {
+		t.Errorf("warnings: %v", res.Warnings)
+	}
+}
+
 func TestCredentialsState(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("CLAUDE_CONFIG_DIR", dir)
