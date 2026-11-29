@@ -33,7 +33,7 @@ Nothing sleeps. The reconcile pass (systemd timer, every `interval`) reads the s
 1. If the limit menu is on screen, press Escape, wait a second, and check the capture again: the menu must be gone and the real input box back. If not, the pane is left alone this time.
 2. Type the "continue" message through the verified wake path (text, settle, Enter, check the box emptied).
 
-Enter is never pressed while any selection menu is on screen: the input-box detection rejects a U+276F line that is a numbered option (`❯ 1. Stop and wait`) or sits next to one, so every wake path (role-loop wakes, the nudge, the resume) skips a pane showing a menu, and the wake re-checks for a menu before each Enter. A menu other than the limit menu (a trust prompt, an `AskUserQuestion` dialog) is never dismissed: only the operator answers those.
+Enter is never pressed while any selection menu is on screen: the input-box detection rejects a U+276F line that is a numbered option (`U+276F 1. Stop and wait`) or sits next to one, so every wake path (role-loop wakes, the nudge, the resume) skips a pane showing a menu, and the wake re-checks for a menu before each Enter. A menu other than the limit menu (a trust prompt, an `AskUserQuestion` dialog) is never dismissed: only the operator answers those.
 
 The pass appends a `limit.resume.fired` event with the counts. When every pane resumed, the schedule is dropped; a pane that hits the limit again re-arms it through its own `StopFailure`. A pane that could not be woken keeps the schedule 30 minutes out, up to 48 tries (a day), after which the schedule is dropped and the coordinator is told to nudge by hand.
 
