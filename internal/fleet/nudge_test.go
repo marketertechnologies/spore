@@ -2,6 +2,8 @@ package fleet
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -20,13 +22,15 @@ type nudgeStub struct {
 	auth      authStatus
 	noAuth    bool
 	loggedOut bool
+	creds     credState
 }
 
 func stubNudge(t *testing.T, s *nudgeStub) {
 	t.Helper()
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	prevP, prevS, prevC, prevSend, prevA := nudgePaneSession, nudgeSessions, nudgeCapture, nudgeSend, nudgeAuthStatus
+	prevP, prevS, prevC, prevSend, prevA, prevCr := nudgePaneSession, nudgeSessions, nudgeCapture, nudgeSend, nudgeAuthStatus, nudgeCredentials
 	nudgeAuthStatus = func() (authStatus, bool) { return s.auth, !s.noAuth }
+	nudgeCredentials = func() credState { return s.creds }
 	if !s.noAuth && s.auth.LoginExpiresAt == nil && !s.loggedOut {
 		s.auth.LoggedIn = true
 	}
@@ -46,7 +50,7 @@ func stubNudge(t *testing.T, s *nudgeStub) {
 		return true, nil
 	}
 	t.Cleanup(func() {
-		nudgePaneSession, nudgeSessions, nudgeCapture, nudgeSend, nudgeAuthStatus = prevP, prevS, prevC, prevSend, prevA
+		nudgePaneSession, nudgeSessions, nudgeCapture, nudgeSend, nudgeAuthStatus, nudgeCredentials = prevP, prevS, prevC, prevSend, prevA, prevCr
 	})
 }
 
@@ -144,9 +148,10 @@ func TestNudge_DryRunSendsNothing(t *testing.T) {
 // pane again: refuse, and keep the records for the real nudge.
 func TestNudge_RefusesWhileLoggedOut(t *testing.T) {
 	for name, s := range map[string]*nudgeStub{
-		"logged out": {loggedOut: true},
-		"expired ms": {auth: authStatus{LoggedIn: true, LoginExpiresAt: []byte("1000")}},
-		"expired ts": {auth: authStatus{LoggedIn: true, LoginExpiresAt: []byte(`"2001-01-01T00:00:00Z"`)}},
+		"logged out":          {loggedOut: true},
+		"blanked credentials": {loggedOut: true, creds: credsReadable},
+		"expired ms":          {auth: authStatus{LoggedIn: true, LoginExpiresAt: []byte("1000")}},
+		"expired ts":          {auth: authStatus{LoggedIn: true, LoginExpiresAt: []byte(`"2001-01-01T00:00:00Z"`)}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s.panes = map[string]string{"%1": "spore/p/w1"}
@@ -184,5 +189,91 @@ func TestAuthStatusExpiry(t *testing.T) {
 		if got := (authStatus{LoggedIn: true, LoginExpiresAt: []byte(raw)}).expired(now); got != want {
 			t.Errorf("expired(%q) = %v, want %v", raw, got, want)
 		}
+	}
+}
+
+// Under the Claude Code sandbox the credentials file is masked, and
+// `claude auth status` reports logged out on a logged-in host: the
+// state is unknown, so the nudge goes ahead with a warning.
+func TestNudge_UnreadableCredentialsProceed(t *testing.T) {
+	s := &nudgeStub{panes: map[string]string{"%1": "spore/p/w1"}, loggedOut: true, creds: credsUnreadable}
+	stubNudge(t, s)
+	record(t, "%1", "spore/p/w1")
+	res, err := Nudge(false)
+	if err != nil || len(res.Nudged) != 1 || len(s.sent) != 1 {
+		t.Fatalf("res=%+v err=%v sent=%v", res, err, s.sent)
+	}
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "unknown") {
+		t.Errorf("warnings: %v", res.Warnings)
+	}
+}
+
+func TestNudge_DryRunNeverRefuses(t *testing.T) {
+	s := &nudgeStub{panes: map[string]string{"%1": "spore/p/w1"}, loggedOut: true}
+	stubNudge(t, s)
+	record(t, "%1", "spore/p/w1")
+	res, err := Nudge(true)
+	if err != nil {
+		t.Fatalf("dry run refused: %v", err)
+	}
+	if len(res.Nudged) != 1 || len(s.sent) != 0 {
+		t.Errorf("dry run: %+v sent=%v", res, s.sent)
+	}
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "logged out") {
+		t.Errorf("warnings: %v", res.Warnings)
+	}
+}
+
+func TestNudge_DryRunUnreadableCredentialsWarnsOnce(t *testing.T) {
+	s := &nudgeStub{panes: map[string]string{"%1": "spore/p/w1"}, loggedOut: true, creds: credsUnreadable}
+	stubNudge(t, s)
+	record(t, "%1", "spore/p/w1")
+	res, err := Nudge(true)
+	if err != nil {
+		t.Fatalf("dry run refused: %v", err)
+	}
+	if len(res.Nudged) != 1 || len(s.sent) != 0 {
+		t.Errorf("dry run: %+v sent=%v", res, s.sent)
+	}
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "unknown") {
+		t.Errorf("warnings: %v", res.Warnings)
+	}
+}
+
+func TestCredentialsState(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", dir)
+	p := filepath.Join(dir, ".credentials.json")
+	if got := credentialsState(); got != credsAbsent {
+		t.Errorf("missing file: %v", got)
+	}
+	if err := os.WriteFile(p, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := credentialsState(); got != credsUnreadable {
+		t.Errorf("empty file: %v", got)
+	}
+	if err := os.WriteFile(p, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := credentialsState(); got != credsReadable {
+		t.Errorf("readable file: %v", got)
+	}
+	if os.Geteuid() != 0 {
+		if err := os.Chmod(p, 0); err != nil {
+			t.Fatal(err)
+		}
+		if got := credentialsState(); got != credsUnreadable {
+			t.Errorf("mode 000: %v", got)
+		}
+	}
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(os.DevNull, p); err != nil {
+		t.Fatal(err)
+	}
+	if got := credentialsState(); got != credsUnreadable {
+		t.Errorf("/dev/null mask: %v", got)
 	}
 }
