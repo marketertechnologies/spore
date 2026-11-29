@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -376,11 +377,15 @@ func sendWakeVerified(session, msg string) (bool, error) {
 	if !hasInputPrompt(pane) {
 		return false, nil
 	}
+	echoed := echoCount(pane, msg)
 	if err := callbudget.Command("tmux", "send-keys", "-t", session, "-l", "--", msg).Run(); err != nil {
 		return false, fmt.Errorf("tmux send-keys text: %w", err)
 	}
 	time.Sleep(wakePasteSettle)
 	for range 2 {
+		if pane, err := capturePane(session); err == nil && menuBlocksEnter(pane, msg) {
+			return false, fmt.Errorf("a selection menu opened in %s before enter; not pressing it", session)
+		}
 		if err := callbudget.Command("tmux", "send-keys", "-t", session, "Enter").Run(); err != nil {
 			return false, fmt.Errorf("tmux send-keys enter: %w", err)
 		}
@@ -389,7 +394,7 @@ func sendWakeVerified(session, msg string) (bool, error) {
 		if err != nil {
 			return false, fmt.Errorf("tmux capture-pane: %w", err)
 		}
-		if wakeSubmitted(pane, msg) {
+		if wakeSubmitted(pane, msg) || wakeLandedBeforeMenu(pane, msg, echoed) {
 			return true, nil
 		}
 	}
@@ -415,14 +420,60 @@ func wakeSubmitted(pane, msg string) bool {
 	if !ok {
 		return false
 	}
-	frag := alnumOnly(msg)
-	if len(frag) > wakePendingFragLen {
-		frag = frag[:wakePendingFragLen]
-	}
+	frag := wakeFrag(msg)
 	if frag == "" {
 		return true
 	}
 	return !strings.Contains(alnumOnly(region), frag)
+}
+
+func wakeFrag(msg string) string {
+	frag := alnumOnly(msg)
+	if len(frag) > wakePendingFragLen {
+		frag = frag[:wakePendingFragLen]
+	}
+	return frag
+}
+
+// pastedPending reports whether the last prompt line's region holds
+// msg, whatever it looks like: a pasted numbered list ("1. rebase")
+// reads as a menu option to isMenuOption.
+func pastedPending(pane, msg string) bool {
+	lines := strings.Split(pane, "\n")
+	prompt := lastPromptLine(lines)
+	frag := wakeFrag(msg)
+	return prompt != -1 && frag != "" && strings.Contains(alnumOnly(inputRegionAt(lines, prompt)), frag)
+}
+
+// menuBlocksEnter reports whether a selection menu, not the pasted
+// msg, is on screen: Enter there would confirm an option.
+func menuBlocksEnter(pane, msg string) bool {
+	return menuOnScreen(pane) && !pastedPending(pane, msg)
+}
+
+// wakeLandedBeforeMenu reports a wake submitted by Enter that a menu
+// then replaced (the limit menu after a fast 429, a permission
+// prompt): msg left the box and the transcript above the menu echoes
+// it more often than the before count taken ahead of the paste, so an
+// echo of an earlier identical wake does not count. Enter went to the
+// input box, since menuBlocksEnter was false just before it.
+func wakeLandedBeforeMenu(pane, msg string, before int) bool {
+	return menuBlocksEnter(pane, msg) && echoCount(pane, msg) > before
+}
+
+// echoCount counts msg's fragment in the transcript above the last
+// prompt line.
+func echoCount(pane, msg string) int {
+	frag := wakeFrag(msg)
+	if frag == "" {
+		return 0
+	}
+	lines := strings.Split(pane, "\n")
+	prompt := lastPromptLine(lines)
+	if prompt == -1 {
+		prompt = len(lines)
+	}
+	return strings.Count(alnumOnly(strings.Join(lines[:prompt], "\n")), frag)
 }
 
 // wakePendingFragLen bounds the message fragment matched against the
@@ -436,9 +487,8 @@ const wakePendingFragLen = 24
 const inputPromptRune = '❯'
 
 // hasInputPrompt reports whether the capture contains a TUI input
-// line. Known limitation: selection dialogs (trust prompt,
-// AskUserQuestion) also render U+276F lines, so a wake fired at a
-// dialog still types into it.
+// line. A selection menu (trust prompt, AskUserQuestion, the usage
+// limit menu) is not one: Enter there confirms an option.
 func hasInputPrompt(pane string) bool {
 	_, ok := lastInputRegion(pane)
 	return ok
@@ -449,18 +499,20 @@ func hasInputPrompt(pane string) bool {
 // character, plus any following lines up to the next full-width rule
 // line or end of capture. Taking the last prompt line matters because
 // submitted messages are echoed into the transcript above with the
-// same glyph. Returns ok=false when no prompt line is present.
+// same glyph. Returns ok=false when no prompt line is present, or
+// when that line is a selection menu's highlighted option: the menu
+// replaces the input box, and the echoed prompts above it are
+// transcript.
 func lastInputRegion(pane string) (string, bool) {
 	lines := strings.Split(pane, "\n")
-	prompt := -1
-	for i, l := range lines {
-		if strings.HasPrefix(strings.TrimSpace(l), string(inputPromptRune)) {
-			prompt = i
-		}
-	}
-	if prompt == -1 {
+	prompt := lastPromptLine(lines)
+	if prompt == -1 || isMenuOption(lines, prompt) {
 		return "", false
 	}
+	return inputRegionAt(lines, prompt), true
+}
+
+func inputRegionAt(lines []string, prompt int) string {
 	var b strings.Builder
 	b.WriteString(lines[prompt])
 	b.WriteString("\n")
@@ -471,7 +523,118 @@ func lastInputRegion(pane string) (string, bool) {
 		b.WriteString(l)
 		b.WriteString("\n")
 	}
-	return b.String(), true
+	return b.String()
+}
+
+func lastPromptLine(lines []string) int {
+	prompt := -1
+	for i, l := range lines {
+		if strings.HasPrefix(strings.TrimSpace(l), string(inputPromptRune)) {
+			prompt = i
+		}
+	}
+	return prompt
+}
+
+// menuOptionRe matches a numbered selection option ("1. Yes", "2) No").
+var menuOptionRe = regexp.MustCompile(`^\d{1,2}[.)]\s+\S`)
+
+// isMenuOption reports whether prompt line i is a selection menu's
+// highlighted option: its text is numbered, or a neighbouring line is
+// a numbered option. Text typed into the input box that starts with
+// "1. " reads as a menu too: sendWakeVerified tells its own pasted
+// text apart (pastedPending), other wakes wait until the box is empty.
+func isMenuOption(lines []string, i int) bool {
+	rest := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(lines[i]), string(inputPromptRune)))
+	if menuOptionRe.MatchString(rest) {
+		return true
+	}
+	for _, j := range []int{i - 1, i + 1} {
+		if j >= 0 && j < len(lines) && menuOptionRe.MatchString(strings.TrimSpace(lines[j])) {
+			return true
+		}
+	}
+	return false
+}
+
+func menuOnScreen(pane string) bool {
+	lines := strings.Split(pane, "\n")
+	prompt := lastPromptLine(lines)
+	return prompt != -1 && isMenuOption(lines, prompt)
+}
+
+// limitMenuWindow bounds the search, in lines above the highlighted
+// option, for the menu block's start (its framing rule or its header)
+// and for the banner above the block.
+const limitMenuWindow = 15
+
+// limitMenuHeader is the question Claude Code's usage-limit menu asks.
+const limitMenuHeader = "what do you want to do"
+
+// limitMenuShowing reports whether the capture ends on Claude Code's
+// usage-limit menu: a selection menu whose block asks "What do you
+// want to do?" and either names the limit in an option ("Stop and wait
+// for limit to reset") or sits right under the limit banner. The block
+// starts after the rule line framing it or, when that block does not
+// match (no rule drawn, or the nearest rule belongs to the transcript),
+// at the header line. Only the block and the few lines above it count,
+// so a question dialog that merely mentions a limit, or a transcript
+// that does, is not taken for it.
+func limitMenuShowing(pane string) bool {
+	lines := strings.Split(pane, "\n")
+	prompt := lastPromptLine(lines)
+	if prompt == -1 || !isMenuOption(lines, prompt) {
+		return false
+	}
+	end := len(lines)
+	for i := prompt + 1; i < len(lines); i++ {
+		if isRuleLine(lines[i]) {
+			end = i
+			break
+		}
+	}
+	floor := max(prompt-limitMenuWindow, 0)
+	for i := prompt - 1; i >= floor; i-- {
+		if isRuleLine(lines[i]) {
+			if limitBlock(lines, i+1, end, max(i-limitMenuWindow, 0)) {
+				return true
+			}
+			break
+		}
+	}
+	// No rule, or a rule higher up in the transcript (the block then
+	// swallows the banner): try the block from the header line.
+	for i := prompt - 1; i >= floor; i-- {
+		if strings.Contains(strings.ToLower(lines[i]), limitMenuHeader) {
+			return limitBlock(lines, i, end, floor)
+		}
+	}
+	return false
+}
+
+// limitBlock reports whether lines[start:end] is the limit menu block:
+// it asks limitMenuHeader and either has an option naming the limit or
+// sits under the limit banner (the three non-blank lines above start,
+// down to floor, mention a limit and a reset).
+func limitBlock(lines []string, start, end, floor int) bool {
+	block := strings.ToLower(strings.Join(lines[start:end], "\n"))
+	if !strings.Contains(block, limitMenuHeader) {
+		return false
+	}
+	for _, l := range lines[start:end] {
+		if menuOptionRe.MatchString(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(l), string(inputPromptRune)))) &&
+			strings.Contains(strings.ToLower(l), "limit") {
+			return true
+		}
+	}
+	var banner []string
+	for i := start - 1; i >= floor && len(banner) < 3; i-- {
+		if t := strings.TrimSpace(lines[i]); t != "" && !isRuleLine(t) {
+			banner = append(banner, strings.ToLower(t))
+		}
+	}
+	above := strings.Join(banner, "\n")
+	return strings.Contains(above, "limit") && strings.Contains(above, "reset")
 }
 
 // isRuleLine reports whether the line is a full-width horizontal rule:

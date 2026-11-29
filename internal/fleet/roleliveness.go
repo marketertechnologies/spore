@@ -298,7 +298,8 @@ func countMarkers(dir, prefix string) (int, error) {
 // state/activity-<key>-r<round>; a changed fingerprint resets the
 // clock, which re-arms the notice (the stall marker is keyed on it).
 // Never kills: a stalled agent may be mid-thought or waiting on a
-// dialog only the operator can answer.
+// dialog only the operator can answer. A pane on a usage limit is
+// reported as waiting instead (checkRoleLimit).
 func checkRoleStall(spec RoleSpawnSpec, round int, expected string, window time.Duration) error {
 	if window <= 0 {
 		return nil
@@ -313,6 +314,9 @@ func checkRoleStall(spec RoleSpawnSpec, round int, expected string, window time.
 	p, err := probeRolePane(session)
 	if err != nil || !p.Exists || agentGone(p, nowFunc()) != "" {
 		return nil
+	}
+	if handled, err := checkRoleLimit(spec, round, session, p.Content); handled {
+		return err
 	}
 	taskDir := task.RoleTaskDir(spec.ProjectRoot, spec.Slug)
 	fp, err := activityFingerprint(taskDir, p.Content)

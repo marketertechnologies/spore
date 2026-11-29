@@ -59,7 +59,8 @@ func TestStopFailure_UsageLimitAlertsOncePerIncident(t *testing.T) {
 	if len(notices) != 1 {
 		t.Fatalf("coordinator notices: %d, want 1: %v", len(notices), notices)
 	}
-	if !strings.HasPrefix(notices[0], "spore-alert: usage limit reached (pane spore/proj/pane1") || !strings.Contains(notices[0], "Resets 2:15pm (Europe/Oslo)") {
+	if !strings.HasPrefix(notices[0], "spore-alert: usage limit reached (pane spore/proj/pane1") || !strings.Contains(notices[0], "Resets 2:15pm (Europe/Oslo)") ||
+		!strings.Contains(notices[0], "spore resumes stopped panes at about") || strings.Contains(notices[0], "Claude Code resumes") {
 		t.Errorf("notice: %q", notices[0])
 	}
 	if len(*env.shown) != 1 || !strings.Contains((*env.shown)[0], "usage limit reached") {
@@ -81,7 +82,7 @@ func TestStopFailure_PlainRateLimitSaysNoReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	n := coordinatorNotices(t, env.coordState, "proj")
-	if len(n) != 1 || !strings.Contains(n[0], "No reset time given") || !strings.Contains(n[0], "spore fleet nudge") {
+	if len(n) != 1 || !strings.Contains(n[0], "No reset time given") || !strings.Contains(n[0], "retries stopped panes every 30 min") {
 		t.Errorf("notice: %v", n)
 	}
 }
@@ -240,5 +241,39 @@ func TestStopFailure_RequeuesOnlyItsSession(t *testing.T) {
 	}
 	if got := pendingJSON(t, inflightDir(inbox, "s2")); len(got) != 1 {
 		t.Errorf("s2's turn touched: %v", got)
+	}
+}
+
+func TestAlertBody_RetryRestopWithoutResetClause(t *testing.T) {
+	reset := time.Date(2026, 11, 29, 1, 0, 0, 0, time.UTC)
+	body := alertBody(Alert{Kind: AlertUsageLimit, Session: "spore/p/w", Detail: "429 Too Many Requests",
+		Resume: LimitResume{ResetAt: reset, FireAt: reset.Add(3 * time.Minute)}})
+	if strings.Contains(body, "Resets :") || !strings.Contains(body, "Resets "+FormatResumeTime(reset)) {
+		t.Errorf("body: %q", body)
+	}
+}
+
+func TestFailedPaneForget_KeepsRewrittenRecord(t *testing.T) {
+	setupAlerts(t, "proj")
+	ts := time.Date(2026, 11, 29, 1, 0, 0, 0, time.UTC)
+	if err := RecordFailedPane(FailedPane{Kind: AlertUsageLimit, PaneID: "%7", Project: "proj", Ts: ts}); err != nil {
+		t.Fatal(err)
+	}
+	loaded, _ := FailedPanes()
+	if err := RecordFailedPane(FailedPane{Kind: AlertUsageLimit, PaneID: "%7", Project: "proj", Ts: ts.Add(time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := loaded[0].Forget(); err != nil {
+		t.Fatal(err)
+	}
+	fresh, _ := FailedPanes()
+	if len(fresh) != 1 {
+		t.Fatalf("rewritten record dropped: %+v", fresh)
+	}
+	if err := fresh[0].Forget(); err != nil {
+		t.Fatal(err)
+	}
+	if left, _ := FailedPanes(); len(left) != 0 {
+		t.Errorf("loaded record not dropped: %+v", left)
 	}
 }

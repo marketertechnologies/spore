@@ -17,9 +17,21 @@ func TestStopFailure_RecordsLedgerAlertWithoutMessage(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	evs, err := events.Read("proj", time.Time{})
+	all, err := events.Read("proj", time.Time{})
 	if err != nil {
 		t.Fatal(err)
+	}
+	var evs, scheduled []events.Event
+	for _, e := range all {
+		switch e.Kind {
+		case events.Alert:
+			evs = append(evs, e)
+		case events.LimitResumeSched:
+			scheduled = append(scheduled, e)
+		}
+	}
+	if len(scheduled) != 1 || scheduled[0].Fields["reset"] == "" || scheduled[0].Fields["fire_at"] == "" {
+		t.Errorf("scheduled events = %+v; want one with reset and fire_at", scheduled)
 	}
 	if len(evs) != 2 || evs[0].Kind != events.Alert || evs[0].Fields["error"] != "rate_limit" || evs[1].Fields["error"] != "server_error" {
 		t.Fatalf("ledger = %+v", evs)

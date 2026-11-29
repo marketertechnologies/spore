@@ -28,13 +28,9 @@ type NudgeResult struct {
 	Warnings []string
 }
 
-// Seams for tests.
+// Test seams; the pane seams are shared with the usage-limit resume
+// (limitresume.go).
 var (
-	nudgeFailedPanes = hooks.FailedPanes
-	nudgePaneSession = tmuxPaneSession
-	nudgeSessions    = listTmuxSessions
-	nudgeCapture     = capturePane
-	nudgeSend        = sendWakeVerified
 	nudgeAuthStatus  = claudeAuthStatus
 	nudgeCredentials = credentialsState
 )
@@ -142,11 +138,14 @@ func loginCheck() (loggedOut bool, warning string) {
 
 // Nudge resumes every pane stopped by an API error: first the panes
 // the StopFailure hook recorded, then any other spore session whose
-// screen shows the error (a pane started before the hook was bound).
-// The operator sessions under spore/pilot/ are never typed into. It
-// refuses (ErrLoggedOut) while `claude auth status` reports the host
-// logged out; a dry run only warns.
-func Nudge(dryRun bool) (NudgeResult, error) {
+// screen shows the error or the usage-limit menu (a pane started
+// before the hook was bound). The operator sessions under spore/pilot/
+// are never typed into. It refuses (ErrLoggedOut) while `claude auth
+// status` reports the host logged out (a dry run only warns). A pane
+// stopped on a usage limit
+// whose reset is still ahead is skipped unless force: spore resumes it
+// after the reset, and a nudge now only hits the limit again.
+func Nudge(dryRun, force bool) (NudgeResult, error) {
 	var res NudgeResult
 	loggedOut, warning := loginCheck()
 	if warning != "" {
@@ -158,25 +157,27 @@ func Nudge(dryRun bool) (NudgeResult, error) {
 		}
 		res.Warnings = append(res.Warnings, "claude reports this host logged out: a real nudge refuses until /login")
 	}
-	recs, err := nudgeFailedPanes()
+	recs, err := resumeFailed()
 	if err != nil {
 		return res, err
 	}
 	seen := map[string]bool{}
 	for _, r := range recs {
-		session, ok := nudgePaneSession(r.PaneID)
+		session, ok := resumeSession(r.PaneID)
 		if !ok || (r.Session != "" && session != r.Session) {
 			_ = r.Forget()
 			res.Skipped = append(res.Skipped, fmt.Sprintf("%s (pane %s gone)", r.Session, r.PaneID))
 			continue
 		}
 		seen[session] = true
-		if nudgeOne(&res, r.PaneID, session, dryRun) && !dryRun {
+		screen, _ := resumeCapture(r.PaneID)
+		limited := r.Kind == hooks.AlertUsageLimit || limitMenuShowing(screen)
+		if nudgeOne(&res, r.PaneID, session, r.Project, screen, limited, dryRun, force) && !dryRun {
 			_ = r.Forget()
 		}
 	}
 
-	sessions, err := nudgeSessions()
+	sessions, err := resumeSessions()
 	if err != nil {
 		return res, err
 	}
@@ -184,28 +185,54 @@ func Nudge(dryRun bool) (NudgeResult, error) {
 		if seen[s] || !isAgentSession(s) {
 			continue
 		}
-		pane, err := nudgeCapture(s)
-		if err != nil || !stoppedOnAPIError(pane) {
+		pane, err := resumeCapture(s)
+		if err != nil {
 			continue
 		}
-		nudgeOne(&res, s, s, dryRun)
+		limited := limitMenuShowing(pane)
+		if !limited && !stoppedOnAPIError(pane) {
+			continue
+		}
+		nudgeOne(&res, s, s, sessionProject(s), pane, limited, dryRun, force)
 	}
 	return res, nil
 }
 
-func nudgeOne(res *NudgeResult, target, session string, dryRun bool) bool {
+// sessionProject is the project segment of a spore session name
+// ("spore/<project>/<slug>", "spore-role/<project>/<slug>/<role>").
+func sessionProject(session string) string {
+	parts := strings.Split(session, "/")
+	if len(parts) < 3 {
+		return ""
+	}
+	return parts[1]
+}
+
+func nudgeOne(res *NudgeResult, target, session, project, screen string, limited, dryRun, force bool) bool {
+	label := session
+	if limitMenuShowing(screen) {
+		label += " (usage limit menu)"
+	}
+	if limited && !force {
+		now := time.Now()
+		if reset, ok := paneResetTime(project, screen, now); ok && reset.After(now) {
+			res.Skipped = append(res.Skipped, fmt.Sprintf("%s (usage limit, resets at %s; spore resumes it then, --force to nudge now)",
+				session, hooks.FormatResumeTime(reset)))
+			return false
+		}
+	}
 	if dryRun {
-		res.Nudged = append(res.Nudged, session)
+		res.Nudged = append(res.Nudged, label)
 		return true
 	}
-	ok, err := nudgeSend(target, NudgeMessage)
+	_, ok, err := resumePane(target)
 	switch {
 	case err != nil:
-		res.Skipped = append(res.Skipped, fmt.Sprintf("%s (%v)", session, err))
+		res.Skipped = append(res.Skipped, fmt.Sprintf("%s (%v)", label, err))
 	case !ok:
-		res.Skipped = append(res.Skipped, session+" (no input prompt; nudge again shortly)")
+		res.Skipped = append(res.Skipped, label+" (no input prompt; nudge again shortly)")
 	default:
-		res.Nudged = append(res.Nudged, session)
+		res.Nudged = append(res.Nudged, label)
 	}
 	return err == nil && ok
 }

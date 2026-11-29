@@ -49,6 +49,9 @@ type Alert struct {
 	PaneID  string
 	Session string
 	Detail  string
+	// Resume is the usage-limit resume spore scheduled, zero for other
+	// kinds.
+	Resume LimitResume
 }
 
 // FailedPane is the record a pane leaves when its turn ended on an
@@ -99,6 +102,13 @@ func StopFailure(in StopFailureInput) error {
 		return errors.Join(errs...)
 	}
 	a := Alert{Kind: kind, Project: project, PaneID: os.Getenv("TMUX_PANE"), Detail: in.LastAssistantMessage}
+	if kind == AlertUsageLimit {
+		if s, err := ScheduleLimitResume(project, in.LastAssistantMessage, alertNow()); err != nil {
+			errs = append(errs, err)
+		} else if s.Pending() {
+			a.Resume = s
+		}
+	}
 	if a.PaneID != "" {
 		a.Session = paneSession(a.PaneID)
 	}
@@ -284,9 +294,22 @@ func FailedPanes() ([]FailedPane, error) {
 	return out, nil
 }
 
-// Forget drops the pane's failed record.
+// Forget drops the pane's failed record, but only the one fp was
+// loaded from: a pane re-stopped since (its StopFailure rewrote the
+// file with a new Ts) keeps the fresh record.
 func (fp FailedPane) Forget() error {
 	if fp.path == "" {
+		return nil
+	}
+	b, err := os.ReadFile(fp.path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var cur FailedPane
+	if json.Unmarshal(b, &cur) == nil && !cur.Ts.Equal(fp.Ts) {
 		return nil
 	}
 	if err := os.Remove(fp.path); err != nil && !os.IsNotExist(err) {
@@ -363,12 +386,21 @@ func alertBody(a Alert) string {
 			"Recover: run /login once in any Claude Code pane, then run %s to resume every stopped pane. Do not restart panes: they keep their context.",
 			pane, detail, nudgeHint)
 	default:
-		if r := resetTime(a.Detail); r != "" {
-			return fmt.Sprintf("usage limit reached (pane %s: %s). Resets %s: Claude Code resumes panes that show a reset time on its own shortly after. "+
-				"Run %s for any pane still stopped after that.", pane, detail, r, nudgeHint)
+		if a.Resume.FireAt.IsZero() {
+			return fmt.Sprintf("usage limit reached (pane %s: %s). No resume scheduled: once the limit clears, run %s to resume every stopped pane.",
+				pane, detail, nudgeHint)
 		}
-		return fmt.Sprintf("usage limit reached (pane %s: %s). No reset time given, so Claude Code will not retry: "+
-			"once the limit clears, run %s to resume every stopped pane.", pane, detail, nudgeHint)
+		at := FormatResumeTime(a.Resume.FireAt)
+		if !a.Resume.ResetAt.IsZero() {
+			reset := resetTime(a.Detail)
+			if reset == "" {
+				reset = FormatResumeTime(a.Resume.ResetAt)
+			}
+			return fmt.Sprintf("usage limit reached (pane %s: %s). Resets %s: spore resumes stopped panes at about %s. "+
+				"Run %s to resume them earlier.", pane, detail, reset, at, "`spore fleet nudge --force`")
+		}
+		return fmt.Sprintf("usage limit reached (pane %s: %s). No reset time given: spore retries stopped panes every %d min, next at about %s. "+
+			"Run %s once the limit clears to resume them sooner.", pane, detail, int(LimitRetryEvery.Minutes()), at, nudgeHint)
 	}
 }
 

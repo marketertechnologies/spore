@@ -145,7 +145,12 @@ for `[fleet] role_stall_minutes` (default 20, 0 disables). The
 coordinator is told once per quiet spell (`<slug>: stalled: ...`);
 any activity re-arms it. Stalls never kill the pane: the agent may be
 waiting on a dialog only the operator can answer. The activity clock
-lives in `state/activity-<role>-r<round>`.
+lives in `state/activity-<role>-r<round>`. A pane stopped on a usage
+limit (limit menu on screen, or a live `usage-limit` record) is not
+stalled: the coordinator is told once per reset
+(`<slug>: <role> waiting for usage limit, resets at X`, marker
+`state/limit-wait-<role>-r<round>-<reset unix>`), and the pane is
+resumed after the reset (docs/alerts.md, "Automatic resume").
 
 ## Roles
 
