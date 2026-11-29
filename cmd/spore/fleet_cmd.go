@@ -357,6 +357,9 @@ func runFleetNudge(args []string) error {
 		return fmt.Errorf("usage: spore fleet nudge [--dry-run] [--force]")
 	}
 	res, err := fleet.Nudge(*dryRun, *force)
+	for _, w := range res.Warnings {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
+	}
 	if err != nil {
 		return err
 	}

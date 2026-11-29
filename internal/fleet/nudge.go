@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -21,13 +23,17 @@ const NudgeMessage = "The API error that stopped your last turn is resolved. Con
 // NudgeResult lists sessions by outcome; Skipped entries carry the
 // reason.
 type NudgeResult struct {
-	Nudged  []string
-	Skipped []string
+	Nudged   []string
+	Skipped  []string
+	Warnings []string
 }
 
-// nudgeAuthStatus is a test seam; the pane seams are shared with the
-// usage-limit resume (limitresume.go).
-var nudgeAuthStatus = claudeAuthStatus
+// Test seams; the pane seams are shared with the usage-limit resume
+// (limitresume.go).
+var (
+	nudgeAuthStatus  = claudeAuthStatus
+	nudgeCredentials = credentialsState
+)
 
 // ErrLoggedOut stops a nudge while the host login is still expired:
 // every nudged pane would fail again on its next request.
@@ -78,18 +84,78 @@ func claudeAuthStatus() (authStatus, bool) {
 	return st, true
 }
 
+type credState int
+
+const (
+	credsAbsent credState = iota
+	credsReadable
+	credsUnreadable
+)
+
+// credentialsState stats Claude Code's credentials file and opens it
+// without reading, so no token is ever touched. The Claude Code
+// sandbox masks the file with /dev/null (a character device, size 0),
+// and the CLI then reports logged out although the host is logged in.
+func credentialsState() credState {
+	dir := os.Getenv("CLAUDE_CONFIG_DIR")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return credsAbsent
+		}
+		dir = filepath.Join(home, ".claude")
+	}
+	p := filepath.Join(dir, ".credentials.json")
+	fi, err := os.Stat(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return credsAbsent
+	}
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
+		return credsUnreadable
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return credsUnreadable
+	}
+	_ = f.Close()
+	return credsReadable
+}
+
+// loginCheck reports whether the host is known to be logged out. A
+// logged-out status is trusted only when the credentials file is
+// absent or readable here: a readable file that reads as logged out is
+// the blanked login Claude Code writes on a failed refresh.
+func loginCheck() (loggedOut bool, warning string) {
+	st, ok := nudgeAuthStatus()
+	if !ok {
+		return false, ""
+	}
+	if !st.LoggedIn && nudgeCredentials() == credsUnreadable {
+		return false, "login state unknown: the claude credentials file is not readable from here (sandboxed shell?); the nudge goes ahead, so if the panes fail again, run /login and nudge from an unsandboxed shell"
+	}
+	return !st.LoggedIn || st.expired(time.Now()), ""
+}
+
 // Nudge resumes every pane stopped by an API error: first the panes
 // the StopFailure hook recorded, then any other spore session whose
 // screen shows the error or the usage-limit menu (a pane started
 // before the hook was bound). The operator sessions under spore/pilot/
 // are never typed into. It refuses (ErrLoggedOut) while `claude auth
-// status` reports the host logged out. A pane stopped on a usage limit
+// status` reports the host logged out (a dry run only warns). A pane
+// stopped on a usage limit
 // whose reset is still ahead is skipped unless force: spore resumes it
 // after the reset, and a nudge now only hits the limit again.
 func Nudge(dryRun, force bool) (NudgeResult, error) {
 	var res NudgeResult
-	if st, ok := nudgeAuthStatus(); ok && (!st.LoggedIn || st.expired(time.Now())) {
-		return res, ErrLoggedOut
+	loggedOut, warning := loginCheck()
+	if warning != "" {
+		res.Warnings = append(res.Warnings, warning)
+	}
+	if loggedOut {
+		if !dryRun {
+			return res, ErrLoggedOut
+		}
+		res.Warnings = append(res.Warnings, "claude reports this host logged out: a real nudge refuses until /login")
 	}
 	recs, err := resumeFailed()
 	if err != nil {
