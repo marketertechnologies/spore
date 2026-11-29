@@ -1,0 +1,290 @@
+package fleet
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/versality/spore/internal/events"
+	"github.com/versality/spore/internal/hooks"
+	"github.com/versality/spore/internal/task"
+)
+
+// Captured-style screens. Each has an echoed prompt in the transcript
+// above, which must never be mistaken for the input box.
+const (
+	inputBoxScreen = "❯ fix the tests\n\n● Done.\n\n" +
+		"────────────────────────────────\n❯ \n────────────────────────────────\n  ? for shortcuts"
+
+	limitMenuScreen = "❯ fix the tests\n\n● Working on it\n" +
+		"  ⎿  You've hit your limit · resets 1am (UTC)\n\n" +
+		"────────────────────────────────\n" +
+		" What do you want to do?\n\n" +
+		" ❯ 1. Stop and wait for limit to reset\n" +
+		"   2. Request more\n" +
+		"   3. Upgrade your plan\n\n" +
+		" Enter to confirm · Esc to cancel"
+
+	trustPromptScreen = "────────────────────────────────\n" +
+		" Do you trust the files in this folder?\n\n" +
+		" /home/u/project\n\n" +
+		" ❯ 1. Yes, proceed\n" +
+		"   2. No, exit\n\n" +
+		" Enter to confirm · Esc to exit"
+
+	askQuestionScreen = "❯ pick a db\n\n● I need a decision.\n\n" +
+		"────────────────────────────────\n" +
+		" Which database should we use?\n\n" +
+		" ❯ 1. Postgres\n     Relational, battle-tested.\n" +
+		"   2. SQLite\n     Embedded.\n" +
+		"   3. Type something.\n\n" +
+		" Enter to select · Esc to cancel"
+)
+
+func TestInputDetectionRejectsMenus(t *testing.T) {
+	cases := []struct {
+		name               string
+		screen             string
+		input, menu, limit bool
+	}{
+		{"input box", inputBoxScreen, true, false, false},
+		{"limit menu", limitMenuScreen, false, true, true},
+		{"trust prompt", trustPromptScreen, false, true, false},
+		{"AskUserQuestion", askQuestionScreen, false, true, false},
+		{"option on the line below", "─────\n Pick\n ❯ Yes\n   2. No\n", false, true, false},
+	}
+	for _, c := range cases {
+		if got := hasInputPrompt(c.screen); got != c.input {
+			t.Errorf("%s: hasInputPrompt = %v, want %v", c.name, got, c.input)
+		}
+		if got := menuOnScreen(c.screen); got != c.menu {
+			t.Errorf("%s: menuOnScreen = %v, want %v", c.name, got, c.menu)
+		}
+		if got := limitMenuShowing(c.screen); got != c.limit {
+			t.Errorf("%s: limitMenuShowing = %v, want %v", c.name, got, c.limit)
+		}
+	}
+	if region, ok := lastInputRegion(inputBoxScreen); !ok || strings.Contains(region, "fix the tests") {
+		t.Errorf("input region = %q %v; want the empty box, not the echoed prompt", region, ok)
+	}
+}
+
+func TestResumePane_DismissesLimitMenuThenWakes(t *testing.T) {
+	s := &nudgeStub{
+		screens:     map[string]string{"t": limitMenuScreen},
+		afterEscape: map[string]string{"t": inputBoxScreen},
+	}
+	stubResumeSeams(t, s)
+	menu, ok, err := resumePane("t")
+	if err != nil || !ok || !menu {
+		t.Fatalf("resumePane = %v %v %v", menu, ok, err)
+	}
+	if strings.Join(s.keys, ",") != "t: Escape" || len(s.sent) != 1 {
+		t.Errorf("keys %v sent %v; want one Escape then the wake", s.keys, s.sent)
+	}
+}
+
+func TestResumePane_StuckMenuSendsNothing(t *testing.T) {
+	s := &nudgeStub{screens: map[string]string{"t": limitMenuScreen}}
+	stubResumeSeams(t, s)
+	_, ok, err := resumePane("t")
+	if !errors.Is(err, errMenuStuck) || ok {
+		t.Fatalf("resumePane = %v %v, want errMenuStuck", ok, err)
+	}
+	if len(s.sent) != 0 {
+		t.Errorf("wake sent with the menu still open: %v", s.sent)
+	}
+}
+
+func TestResumePane_LeavesOtherMenusAlone(t *testing.T) {
+	for _, screen := range []string{trustPromptScreen, askQuestionScreen} {
+		s := &nudgeStub{screens: map[string]string{"t": screen}}
+		stubResumeSeams(t, s)
+		if _, _, err := resumePane("t"); !errors.Is(err, errOtherMenu) {
+			t.Errorf("err = %v, want errOtherMenu", err)
+		}
+		if len(s.keys)+len(s.sent) != 0 {
+			t.Errorf("typed into an operator dialog: keys %v sent %v", s.keys, s.sent)
+		}
+	}
+}
+
+func limitFixture(t *testing.T) (root string, s *nudgeStub, now *time.Time) {
+	t.Helper()
+	root = newGitRepoFor(t, "lp")
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("SPORE_COORDINATOR_STATE_DIR", t.TempDir())
+	s = &nudgeStub{
+		panes: map[string]string{"%1": "spore-role/lp/t/engineer"},
+		sessions: []string{
+			"spore-role/lp/t/engineer", "spore/lp/w1", "spore/lp/healthy", "spore/other/w1",
+		},
+		screens: map[string]string{
+			"%1":               limitMenuScreen,
+			"spore/lp/w1":      limitMenuScreen,
+			"spore/lp/healthy": inputBoxScreen,
+			"spore/other/w1":   limitMenuScreen,
+		},
+		afterEscape: map[string]string{"%1": inputBoxScreen, "spore/lp/w1": inputBoxScreen},
+	}
+	stubResumeSeams(t, s)
+	prevFailed, prevNow := resumeFailed, nowFunc
+	resumeFailed = hooks.FailedPanes
+	tnow := time.Date(2026, 11, 29, 0, 30, 0, 0, time.UTC)
+	now = &tnow
+	nowFunc = func() time.Time { return *now }
+	t.Cleanup(func() { resumeFailed, nowFunc = prevFailed, prevNow })
+	if err := hooks.RecordFailedPane(hooks.FailedPane{Kind: hooks.AlertUsageLimit, PaneID: "%1",
+		Session: "spore-role/lp/t/engineer", Project: "lp", Ts: tnow}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hooks.ScheduleLimitResume("lp", "resets 1am (UTC)", tnow); err != nil {
+		t.Fatal(err)
+	}
+	return root, s, now
+}
+
+func firedEvents(t *testing.T) []events.Event {
+	t.Helper()
+	all, err := events.Read("lp", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []events.Event
+	for _, e := range all {
+		if e.Kind == events.LimitResumeFired {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func TestResumeLimitedPanes_FiresOnceDue(t *testing.T) {
+	root, s, now := limitFixture(t)
+
+	resumeLimitedPanes(root)
+	if len(s.keys)+len(s.sent) != 0 {
+		t.Fatalf("fired before the reset: keys %v sent %v", s.keys, s.sent)
+	}
+
+	*now = time.Date(2026, 11, 29, 1, 6, 0, 0, time.UTC)
+	resumeLimitedPanes(root)
+	if len(s.sent) != 2 || !strings.HasPrefix(s.sent[0], "%1: ") || !strings.HasPrefix(s.sent[1], "spore/lp/w1: ") {
+		t.Errorf("sent %v; want the recorded pane, then the screen-scanned one (not the other project)", s.sent)
+	}
+	if _, ok := hooks.LoadLimitResume("lp"); ok {
+		t.Error("schedule kept after every pane resumed")
+	}
+	if left, _ := hooks.FailedPanes(); len(left) != 0 {
+		t.Errorf("records left: %+v", left)
+	}
+	evs := firedEvents(t)
+	if len(evs) != 1 || evs[0].Detail != "resumed" || evs[0].Fields["resumed"] != "2" ||
+		!strings.Contains(evs[0].Fields["panes"], "usage limit menu dismissed") {
+		t.Errorf("fired events = %+v", evs)
+	}
+}
+
+func TestResumeLimitedPanes_RetriesStuckPanesThenGivesUp(t *testing.T) {
+	root, s, now := limitFixture(t)
+	delete(s.afterEscape, "spore/lp/w1")
+	*now = time.Date(2026, 11, 29, 1, 6, 0, 0, time.UTC)
+	resumeLimitedPanes(root)
+	sched, ok := hooks.LoadLimitResume("lp")
+	if !ok || sched.Retries != 1 || !sched.FireAt.Equal(now.Add(hooks.LimitRetryEvery)) {
+		t.Fatalf("retry schedule = %+v %v", sched, ok)
+	}
+	if evs := firedEvents(t); len(evs) != 1 || evs[0].Detail != "retry" || !strings.Contains(evs[0].Fields["stuck"], "spore/lp/w1") {
+		t.Errorf("fired events = %+v", evs)
+	}
+
+	sched.Retries = hooks.LimitRetryMax - 1
+	if err := hooks.SaveLimitResume("lp", sched); err != nil {
+		t.Fatal(err)
+	}
+	*now = sched.FireAt
+	resumeLimitedPanes(root)
+	if _, ok := hooks.LoadLimitResume("lp"); ok {
+		t.Error("schedule kept past the retry cap")
+	}
+	if evs := firedEvents(t); evs[len(evs)-1].Detail != "gave up" {
+		t.Errorf("last fired event = %+v", evs[len(evs)-1])
+	}
+}
+
+func TestNudge_LimitMenuBeforeResetSkipsUnlessForced(t *testing.T) {
+	s := &nudgeStub{
+		sessions:    []string{"spore/p/w1"},
+		screens:     map[string]string{"spore/p/w1": strings.Replace(limitMenuScreen, "resets 1am (UTC)", "resets "+time.Now().Add(3*time.Hour).UTC().Format("3:04pm")+" (UTC)", 1)},
+		afterEscape: map[string]string{"spore/p/w1": inputBoxScreen},
+	}
+	stubNudge(t, s)
+	res, err := Nudge(false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Nudged) != 0 || len(res.Skipped) != 1 || !strings.Contains(res.Skipped[0], "resets at") {
+		t.Fatalf("unforced: %+v", res)
+	}
+	if len(s.keys)+len(s.sent) != 0 {
+		t.Fatalf("typed before reset: keys %v sent %v", s.keys, s.sent)
+	}
+	res, err = Nudge(false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Nudged) != 1 || !strings.Contains(res.Nudged[0], "usage limit menu") || len(s.sent) != 1 {
+		t.Fatalf("forced: %+v sent %v", res, s.sent)
+	}
+	if strings.Join(s.keys, ",") != "spore/p/w1: Escape" {
+		t.Errorf("keys = %v", s.keys)
+	}
+}
+
+func TestCheckRoleStall_ReportsLimitWaitOnce(t *testing.T) {
+	root, inbox := livenessFixture(t)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	f := stubPanes(t)
+	ns := &nudgeStub{screens: map[string]string{}}
+	stubResumeSeams(t, ns)
+	prevFailed := resumeFailed
+	resumeFailed = func() ([]hooks.FailedPane, error) { return nil, nil }
+	t.Cleanup(func() { resumeFailed = prevFailed })
+
+	spec := EngineerSpec(root, "demo")
+	session, _ := spec.SessionName()
+	f.now = time.Date(2026, 11, 29, 0, 30, 0, 0, time.UTC)
+	f.panes[session] = &paneProbe{Exists: true, Command: "claude", Created: f.now, Content: limitMenuScreen}
+	ns.screens[session] = limitMenuScreen
+	ns.afterEscape = map[string]string{session: inputBoxScreen}
+	ns.sessions = []string{session}
+	expected := task.EngineerResponsePath(root, "demo", 1)
+	for range 4 {
+		if err := checkRoleStall(spec, 0, expected, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		f.now = f.now.Add(10 * time.Minute)
+	}
+	bodies := envBodies(t, inbox)
+	if len(bodies) != 1 || !strings.Contains(bodies[0], "waiting for usage limit, resets at") || strings.Contains(bodies[0], "stalled") {
+		t.Fatalf("notices = %q, want one limit wait", bodies)
+	}
+	if _, ok := hooks.LoadLimitResume("demo-project"); !ok {
+		t.Error("no schedule made for a pane the hook missed")
+	}
+	if len(ns.sent) != 0 {
+		t.Errorf("woke before reset: %v", ns.sent)
+	}
+
+	f.now = time.Date(2026, 11, 29, 1, 10, 0, 0, time.UTC)
+	if err := checkRoleStall(spec, 0, expected, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if len(ns.sent) != 1 || strings.Join(ns.keys, ",") != session+": Escape" {
+		t.Errorf("after reset: keys %v sent %v; want the resume path", ns.keys, ns.sent)
+	}
+	if n := len(envBodies(t, inbox)); n != 1 {
+		t.Errorf("notices after reset = %d, want 1", n)
+	}
+}

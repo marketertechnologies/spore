@@ -59,7 +59,8 @@ func TestStopFailure_UsageLimitAlertsOncePerIncident(t *testing.T) {
 	if len(notices) != 1 {
 		t.Fatalf("coordinator notices: %d, want 1: %v", len(notices), notices)
 	}
-	if !strings.HasPrefix(notices[0], "spore-alert: usage limit reached (pane spore/proj/pane1") || !strings.Contains(notices[0], "Resets 2:15pm (Europe/Oslo)") {
+	if !strings.HasPrefix(notices[0], "spore-alert: usage limit reached (pane spore/proj/pane1") || !strings.Contains(notices[0], "Resets 2:15pm (Europe/Oslo)") ||
+		!strings.Contains(notices[0], "spore resumes stopped panes at about") || strings.Contains(notices[0], "Claude Code resumes") {
 		t.Errorf("notice: %q", notices[0])
 	}
 	if len(*env.shown) != 1 || !strings.Contains((*env.shown)[0], "usage limit reached") {
@@ -81,7 +82,7 @@ func TestStopFailure_PlainRateLimitSaysNoReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	n := coordinatorNotices(t, env.coordState, "proj")
-	if len(n) != 1 || !strings.Contains(n[0], "No reset time given") || !strings.Contains(n[0], "spore fleet nudge") {
+	if len(n) != 1 || !strings.Contains(n[0], "No reset time given") || !strings.Contains(n[0], "retries stopped panes every 30 min") {
 		t.Errorf("notice: %v", n)
 	}
 }

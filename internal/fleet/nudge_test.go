@@ -15,7 +15,11 @@ type nudgeStub struct {
 	sessions []string
 	screens  map[string]string
 	sent     []string
+	keys     []string
 	noPrompt map[string]bool
+	// afterEscape is the screen a target shows once Escape is pressed;
+	// absent means the escape leaves the screen unchanged.
+	afterEscape map[string]string
 
 	auth      authStatus
 	noAuth    bool
@@ -25,28 +29,52 @@ type nudgeStub struct {
 func stubNudge(t *testing.T, s *nudgeStub) {
 	t.Helper()
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	prevP, prevS, prevC, prevSend, prevA := nudgePaneSession, nudgeSessions, nudgeCapture, nudgeSend, nudgeAuthStatus
+	t.Setenv("SPORE_COORDINATOR_STATE_DIR", t.TempDir())
+	stubResumeSeams(t, s)
+	prevA := nudgeAuthStatus
 	nudgeAuthStatus = func() (authStatus, bool) { return s.auth, !s.noAuth }
 	if !s.noAuth && s.auth.LoginExpiresAt == nil && !s.loggedOut {
 		s.auth.LoggedIn = true
 	}
-	nudgePaneSession = func(id string) (string, bool) { v, ok := s.panes[id]; return v, ok }
-	nudgeSessions = func() ([]string, error) { return s.sessions, nil }
-	nudgeCapture = func(name string) (string, error) {
+	t.Cleanup(func() { nudgeAuthStatus = prevA })
+}
+
+// stubResumeSeams is the fake tmux behind both the nudge and the
+// usage-limit resume.
+func stubResumeSeams(t *testing.T, s *nudgeStub) {
+	t.Helper()
+	prevP, prevS, prevC, prevSend, prevK, prevSleep := resumeSession, resumeSessions, resumeCapture, resumeSend, resumeKey, resumeSleep
+	resumeSession = func(id string) (string, bool) { v, ok := s.panes[id]; return v, ok }
+	resumeSessions = func() ([]string, error) { return s.sessions, nil }
+	resumeCapture = func(name string) (string, error) {
 		if v, ok := s.screens[name]; ok {
 			return v, nil
 		}
 		return "", errors.New("no such session")
 	}
-	nudgeSend = func(target, msg string) (bool, error) {
+	resumeKey = func(target, key string) error {
+		s.keys = append(s.keys, target+": "+key)
+		if key == "Enter" {
+			t.Errorf("Enter pressed on %s through the key seam", target)
+		}
+		if v, ok := s.afterEscape[target]; ok && key == "Escape" {
+			s.screens[target] = v
+		}
+		return nil
+	}
+	resumeSleep = func(time.Duration) {}
+	resumeSend = func(target, msg string) (bool, error) {
 		if s.noPrompt[target] {
 			return false, nil
+		}
+		if !hasInputPrompt(s.screens[target]) && s.screens[target] != "" {
+			t.Errorf("wake sent to %s while it shows no input box:\n%s", target, s.screens[target])
 		}
 		s.sent = append(s.sent, target+": "+msg)
 		return true, nil
 	}
 	t.Cleanup(func() {
-		nudgePaneSession, nudgeSessions, nudgeCapture, nudgeSend, nudgeAuthStatus = prevP, prevS, prevC, prevSend, prevA
+		resumeSession, resumeSessions, resumeCapture, resumeSend, resumeKey, resumeSleep = prevP, prevS, prevC, prevSend, prevK, prevSleep
 	})
 }
 
@@ -88,7 +116,7 @@ func TestNudge_ResumesEveryStoppedPane(t *testing.T) {
 	record(t, "%2", "spore-role/p/t/engineer")
 	record(t, "%9", "spore/p/gone")
 
-	res, err := Nudge(false)
+	res, err := Nudge(false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +140,7 @@ func TestNudge_KeepsRecordWhenPaneHasNoPrompt(t *testing.T) {
 	s := &nudgeStub{panes: map[string]string{"%1": "spore/p/w1"}, noPrompt: map[string]bool{"%1": true}}
 	stubNudge(t, s)
 	record(t, "%1", "spore/p/w1")
-	res, err := Nudge(false)
+	res, err := Nudge(false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +156,7 @@ func TestNudge_DryRunSendsNothing(t *testing.T) {
 	s := &nudgeStub{panes: map[string]string{"%1": "spore/p/w1"}}
 	stubNudge(t, s)
 	record(t, "%1", "spore/p/w1")
-	res, err := Nudge(true)
+	res, err := Nudge(true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +180,7 @@ func TestNudge_RefusesWhileLoggedOut(t *testing.T) {
 			s.panes = map[string]string{"%1": "spore/p/w1"}
 			stubNudge(t, s)
 			record(t, "%1", "spore/p/w1")
-			if _, err := Nudge(false); !errors.Is(err, ErrLoggedOut) {
+			if _, err := Nudge(false, false); !errors.Is(err, ErrLoggedOut) {
 				t.Fatalf("err = %v, want ErrLoggedOut", err)
 			}
 			if len(s.sent) != 0 {
@@ -171,7 +199,7 @@ func TestNudge_UnknownAuthStatusProceeds(t *testing.T) {
 	s := &nudgeStub{panes: map[string]string{"%1": "spore/p/w1"}, noAuth: true}
 	stubNudge(t, s)
 	record(t, "%1", "spore/p/w1")
-	res, err := Nudge(false)
+	res, err := Nudge(false, false)
 	if err != nil || len(res.Nudged) != 1 {
 		t.Fatalf("res=%+v err=%v", res, err)
 	}

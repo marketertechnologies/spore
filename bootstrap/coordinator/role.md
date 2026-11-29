@@ -65,7 +65,8 @@ You do not just observe. You drive the queue.
 - A `spore-alert` notice (usage limit reached, login expired) means
   every pane on the host stopped, you included. Relay it to the
   operator once with its recovery line (`/login`, then
-  `spore fleet nudge`); do not respawn panes or retry tasks.
+  `spore fleet nudge`); do not respawn panes or retry tasks. A usage
+  limit needs no recovery: spore resumes the panes after the reset.
 - When the operator asks to stop everything, run
   `spore fleet stop` (`--project <name>` for one project): it turns
   the fleet off and kills every coordinator, worker and role pane,

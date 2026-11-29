@@ -35,7 +35,7 @@ Usage:
   spore fleet disable
   spore fleet stop [--project NAME]
   spore fleet status
-  spore fleet nudge [--dry-run]
+  spore fleet nudge [--dry-run] [--force]
   spore fleet worker-agent [claude|codex | --clear]
 
 Subcommands:
@@ -78,6 +78,9 @@ Subcommands:
                   /login or after the limit clears. Host-wide; never
                   types into spore/pilot/ sessions. Refuses while
                   "claude auth status" reports the host logged out.
+                  Closes the usage-limit menu with Escape first; skips a
+                  usage-limited pane before its reset time unless
+                  --force (spore resumes those on its own after reset).
                   --dry-run lists them.
   worker-agent    Print the effective [fleet.workers] default agent and its
                   source. With claude|codex, write it to the host-side
@@ -348,11 +351,12 @@ func runFleetStatus(args []string) error {
 func runFleetNudge(args []string) error {
 	fs := flag.NewFlagSet("fleet nudge", flag.ContinueOnError)
 	dryRun := fs.Bool("dry-run", false, "list the panes without typing into them")
+	force := fs.Bool("force", false, "nudge usage-limited panes before their reset time")
 	fs.SetOutput(io.Discard)
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
-		return fmt.Errorf("usage: spore fleet nudge [--dry-run]")
+		return fmt.Errorf("usage: spore fleet nudge [--dry-run] [--force]")
 	}
-	res, err := fleet.Nudge(*dryRun)
+	res, err := fleet.Nudge(*dryRun, *force)
 	if err != nil {
 		return err
 	}

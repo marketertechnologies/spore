@@ -49,6 +49,9 @@ type Alert struct {
 	PaneID  string
 	Session string
 	Detail  string
+	// Resume is the usage-limit resume spore scheduled, zero for other
+	// kinds.
+	Resume LimitResume
 }
 
 // FailedPane is the record a pane leaves when its turn ended on an
@@ -99,6 +102,11 @@ func StopFailure(in StopFailureInput) error {
 		return errors.Join(errs...)
 	}
 	a := Alert{Kind: kind, Project: project, PaneID: os.Getenv("TMUX_PANE"), Detail: in.LastAssistantMessage}
+	if kind == AlertUsageLimit {
+		s, err := ScheduleLimitResume(project, in.LastAssistantMessage, alertNow())
+		errs = append(errs, err)
+		a.Resume = s
+	}
 	if a.PaneID != "" {
 		a.Session = paneSession(a.PaneID)
 	}
@@ -363,12 +371,17 @@ func alertBody(a Alert) string {
 			"Recover: run /login once in any Claude Code pane, then run %s to resume every stopped pane. Do not restart panes: they keep their context.",
 			pane, detail, nudgeHint)
 	default:
-		if r := resetTime(a.Detail); r != "" {
-			return fmt.Sprintf("usage limit reached (pane %s: %s). Resets %s: Claude Code resumes panes that show a reset time on its own shortly after. "+
-				"Run %s for any pane still stopped after that.", pane, detail, r, nudgeHint)
+		if a.Resume.FireAt.IsZero() {
+			return fmt.Sprintf("usage limit reached (pane %s: %s). No resume scheduled: once the limit clears, run %s to resume every stopped pane.",
+				pane, detail, nudgeHint)
 		}
-		return fmt.Sprintf("usage limit reached (pane %s: %s). No reset time given, so Claude Code will not retry: "+
-			"once the limit clears, run %s to resume every stopped pane.", pane, detail, nudgeHint)
+		at := FormatResumeTime(a.Resume.FireAt)
+		if !a.Resume.ResetAt.IsZero() {
+			return fmt.Sprintf("usage limit reached (pane %s: %s). Resets %s: spore resumes stopped panes at about %s. "+
+				"Run %s to resume them earlier.", pane, detail, resetTime(a.Detail), at, "`spore fleet nudge --force`")
+		}
+		return fmt.Sprintf("usage limit reached (pane %s: %s). No reset time given: spore retries stopped panes every %d min, next at about %s. "+
+			"Run %s once the limit clears to resume them sooner.", pane, detail, int(LimitRetryEvery.Minutes()), at, nudgeHint)
 	}
 }
 

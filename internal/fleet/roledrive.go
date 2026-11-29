@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -381,6 +382,9 @@ func sendWakeVerified(session, msg string) (bool, error) {
 	}
 	time.Sleep(wakePasteSettle)
 	for range 2 {
+		if pane, err := capturePane(session); err == nil && menuOnScreen(pane) {
+			return false, fmt.Errorf("a selection menu opened in %s before enter; not pressing it", session)
+		}
 		if err := callbudget.Command("tmux", "send-keys", "-t", session, "Enter").Run(); err != nil {
 			return false, fmt.Errorf("tmux send-keys enter: %w", err)
 		}
@@ -436,9 +440,8 @@ const wakePendingFragLen = 24
 const inputPromptRune = '❯'
 
 // hasInputPrompt reports whether the capture contains a TUI input
-// line. Known limitation: selection dialogs (trust prompt,
-// AskUserQuestion) also render U+276F lines, so a wake fired at a
-// dialog still types into it.
+// line. A selection menu (trust prompt, AskUserQuestion, the usage
+// limit menu) is not one: Enter there confirms an option.
 func hasInputPrompt(pane string) bool {
 	_, ok := lastInputRegion(pane)
 	return ok
@@ -449,16 +452,14 @@ func hasInputPrompt(pane string) bool {
 // character, plus any following lines up to the next full-width rule
 // line or end of capture. Taking the last prompt line matters because
 // submitted messages are echoed into the transcript above with the
-// same glyph. Returns ok=false when no prompt line is present.
+// same glyph. Returns ok=false when no prompt line is present, or
+// when that line is a selection menu's highlighted option: the menu
+// replaces the input box, and the echoed prompts above it are
+// transcript.
 func lastInputRegion(pane string) (string, bool) {
 	lines := strings.Split(pane, "\n")
-	prompt := -1
-	for i, l := range lines {
-		if strings.HasPrefix(strings.TrimSpace(l), string(inputPromptRune)) {
-			prompt = i
-		}
-	}
-	if prompt == -1 {
+	prompt := lastPromptLine(lines)
+	if prompt == -1 || isMenuOption(lines, prompt) {
 		return "", false
 	}
 	var b strings.Builder
@@ -472,6 +473,63 @@ func lastInputRegion(pane string) (string, bool) {
 		b.WriteString("\n")
 	}
 	return b.String(), true
+}
+
+func lastPromptLine(lines []string) int {
+	prompt := -1
+	for i, l := range lines {
+		if strings.HasPrefix(strings.TrimSpace(l), string(inputPromptRune)) {
+			prompt = i
+		}
+	}
+	return prompt
+}
+
+// menuOptionRe matches a numbered selection option ("1. Yes", "2) No").
+var menuOptionRe = regexp.MustCompile(`^\d{1,2}[.)]\s+\S`)
+
+// isMenuOption reports whether prompt line i is a selection menu's
+// highlighted option: its text is numbered, or a neighbouring line is
+// a numbered option. Text typed into the input box that starts with
+// "1. " reads as a menu too; that only delays a wake, never misfires.
+func isMenuOption(lines []string, i int) bool {
+	rest := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(lines[i]), string(inputPromptRune)))
+	if menuOptionRe.MatchString(rest) {
+		return true
+	}
+	for _, j := range []int{i - 1, i + 1} {
+		if j >= 0 && j < len(lines) && menuOptionRe.MatchString(strings.TrimSpace(lines[j])) {
+			return true
+		}
+	}
+	return false
+}
+
+// menuOnScreen reports whether the capture ends on a selection menu.
+func menuOnScreen(pane string) bool {
+	lines := strings.Split(pane, "\n")
+	prompt := lastPromptLine(lines)
+	return prompt != -1 && isMenuOption(lines, prompt)
+}
+
+// limitMenuWindow is how many lines above the highlighted option are
+// searched for the usage-limit wording.
+const limitMenuWindow = 15
+
+// limitMenuShowing reports whether the capture ends on Claude Code's
+// usage-limit menu ("What do you want to do?" with numbered options
+// such as "Stop and wait for limit to reset"): a selection menu with
+// "limit" in it or in the lines just above it.
+func limitMenuShowing(pane string) bool {
+	lines := strings.Split(pane, "\n")
+	prompt := lastPromptLine(lines)
+	if prompt == -1 || !isMenuOption(lines, prompt) {
+		return false
+	}
+	start := max(prompt-limitMenuWindow, 0)
+	end := min(prompt+limitMenuWindow, len(lines))
+	text := strings.ToLower(strings.Join(lines[start:end], "\n"))
+	return strings.Contains(text, "limit")
 }
 
 // isRuleLine reports whether the line is a full-width horizontal rule:

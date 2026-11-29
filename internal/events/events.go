@@ -44,6 +44,8 @@ const (
 	ReconcileFailed    = "reconcile.failed"
 	PROpened           = "pr.opened"
 	Redaction          = "redaction"
+	LimitResumeSched   = "limit.resume.scheduled"
+	LimitResumeFired   = "limit.resume.fired"
 )
 
 // FileName is the ledger's name inside the project state dir.

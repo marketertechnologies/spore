@@ -9,6 +9,7 @@ Claude Code fires `StopFailure` instead of `Stop` when an API error ends a turn.
 - puts the failed turn's inbox messages back (see "Inbox messages" below), for any API error;
 - for `rate_limit` raises a `usage-limit` alert, for `authentication_failed` or `oauth_org_not_allowed` a `login` alert;
 - records the pane under `$XDG_STATE_HOME/spore/alerts/panes/` (default `~/.local/state/spore/alerts/`) for `spore fleet nudge`.
+- for `rate_limit` also schedules an automatic resume (see "Automatic resume" below).
 
 Panes read hook settings at start, so a pane started before the hook was bound has no `StopFailure` hook. `spore fleet nudge` also covers those by reading the screen.
 
@@ -21,7 +22,22 @@ Each alert is claimed with an exclusive file under the alerts dir:
 
 A successful turn in any spore pane (its Stop hook, `spore hooks watch-inbox`) drops that pane's record and releases claims older than 15 minutes, so the next incident alerts again while a per-minute 429 burst does not re-alert.
 
-A usage-limit notice quotes the reset time when the banner has one. Claude Code resumes those panes itself about a minute after the reset. A 429 without a reset time ("not your usage limit") is never retried.
+A usage-limit notice quotes the reset time when the banner has one and says when spore resumes the stopped panes ("spore resumes stopped panes at about X"). Claude Code itself does not resume them: after a usage limit current Claude Code shows a "What do you want to do?" menu ("1. Stop and wait for limit to reset", ...) and waits there.
+
+## Automatic resume
+
+The `StopFailure` hook parses the reset time out of the banner (`resets 1am (UTC)`, `resets 2:15pm (Europe/Oslo)`, `resets Dec 3, 1am (UTC)`, `resets 14:00`; without a zone the host's zone, without a date the next occurrence) and writes a resume schedule to `<coordinator state dir>/<project>/limit-resume.json` (default `~/.local/state/spore/coordinator/<project>/`): fire at the reset plus 1 to 5 minutes of random jitter. A banner with no parsable reset time (or a zone that does not load) falls back to a retry every 30 minutes. Every stopped pane reports the same incident, so a pending schedule for the same reset is kept, not re-jittered. Each new schedule appends a `limit.resume.scheduled` event to the project ledger.
+
+Nothing sleeps. The reconcile pass (systemd timer, every `interval`) reads the schedule and, once it is due, resumes each of the project's panes stopped on the limit: the panes the hook recorded with a `usage-limit` record, plus any other `spore/<project>/` or `spore-role/<project>/` pane whose screen shows the limit menu. For each pane:
+
+1. If the limit menu is on screen, press Escape, wait a second, and check the capture again: the menu must be gone and the real input box back. If not, the pane is left alone this time.
+2. Type the "continue" message through the verified wake path (text, settle, Enter, check the box emptied).
+
+Enter is never pressed while any selection menu is on screen: the input-box detection rejects a U+276F line that is a numbered option (`❯ 1. Stop and wait`) or sits next to one, so every wake path (role-loop wakes, the nudge, the resume) skips a pane showing a menu, and the wake re-checks for a menu before each Enter. A menu other than the limit menu (a trust prompt, an `AskUserQuestion` dialog) is never dismissed: only the operator answers those.
+
+The pass appends a `limit.resume.fired` event with the counts. When every pane resumed, the schedule is dropped; a pane that hits the limit again re-arms it through its own `StopFailure`. A pane that could not be woken keeps the schedule 30 minutes out, up to 48 tries (a day), after which the schedule is dropped and the coordinator is told to nudge by hand.
+
+The role-loop stall detector treats a role pane on the limit menu, or with a live `usage-limit` record, as waiting, not stalled: the coordinator gets one `<slug>: <role> waiting for usage limit, resets at X` notice per reset and no stall notice. A pane the hook missed gets a schedule from its screen; once the schedule is due the pane goes through the same resume path.
 
 ## Coordinator crash loop
 
@@ -34,7 +50,7 @@ Login expired:
 1. Run `/login` once in any Claude Code pane (for example `tmux attach -t spore/<project>/coordinator`). It rewrites `~/.claude/.credentials.json` for every pane. Do not restart panes: they pick up the new login on their next request and keep their context.
 2. Run `spore fleet nudge` from a shell on the host. It types a "continue" message into every pane the hook recorded and into any other `spore/` or `spore-role/` pane whose screen shows `Please run /login` or an `API Error` that is not being retried. It never types into `spore/pilot/` sessions. `--dry-run` lists the panes. It first asks `claude auth status --json` and refuses while that reports `loggedIn: false` or a past `loginExpiresAt` (a blanked credentials file reads as logged out), so a nudge before `/login` does not fail every pane again. Without a readable status (no `claude` on `PATH`) it goes ahead.
 
-Usage limit without a reset time: wait for the limit to clear, then run `spore fleet nudge`.
+Usage limit: nothing to do; spore resumes the panes after the reset. `spore fleet nudge` also recognises the limit menu (its output says `usage limit menu`) and closes it the same way, but it skips a usage-limited pane whose reset time (read from the screen, else from the schedule) is still ahead, printing `resets at X`; `--force` nudges it anyway, for example after buying more usage.
 
 Check: `spore fleet status` (alerts), and the panes' inboxes drain within a minute.
 

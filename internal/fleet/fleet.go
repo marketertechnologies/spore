@@ -146,6 +146,7 @@ func Reconcile(cfg Config) (Result, error) {
 	}
 
 	coordinatorWarning := superviseCoordinator(cfg.ProjectRoot, slices.Contains(sessions, CoordinatorSessionName(cfg.ProjectRoot)))
+	resumeLimitedPanes(cfg.ProjectRoot)
 
 	matterRes := syncMatters(cfg.ProjectRoot)
 
