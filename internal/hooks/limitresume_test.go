@@ -132,13 +132,6 @@ func TestScheduleLimitResume_PersistsAndDedupes(t *testing.T) {
 	if !later.ResetAt.Equal(time.Date(2026, 11, 29, 6, 0, 0, 0, time.UTC)) {
 		t.Errorf("new reset not taken: %+v", later)
 	}
-
-	if err := ClearLimitResume("proj"); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := LoadLimitResume("proj"); ok {
-		t.Error("schedule survived clear")
-	}
 }
 
 func TestScheduleLimitResume_UnparsedFallsBackToRetry(t *testing.T) {
@@ -301,5 +294,24 @@ func TestStopFailure_UnsavedResumeIsNotPromised(t *testing.T) {
 	_ = StopFailure(StopFailureInput{Error: "rate_limit", LastAssistantMessage: limitBanner})
 	if len(*env.shown) != 1 || strings.Contains((*env.shown)[0], "spore resumes") || !strings.Contains((*env.shown)[0], "No resume scheduled") {
 		t.Errorf("operator display: %v", *env.shown)
+	}
+}
+
+func TestClaimLimitResume_NoScheduleLeavesNoState(t *testing.T) {
+	coord := t.TempDir()
+	t.Setenv("SPORE_COORDINATOR_STATE_DIR", coord)
+	if _, ok, err := ClaimLimitResume("quiet", time.Now()); ok || err != nil {
+		t.Fatalf("claim = %v %v", ok, err)
+	}
+	if _, err := os.Stat(filepath.Join(coord, "quiet")); !os.IsNotExist(err) {
+		t.Errorf("state dir created for a project with no schedule: %v", err)
+	}
+}
+
+func TestGiveUpHeld_ExpiresAfterHold(t *testing.T) {
+	now := time.Now()
+	s := LimitResume{GaveUp: true, FiredAt: now.Add(-time.Hour)}
+	if !s.GiveUpHeld(now) || s.GiveUpHeld(now.Add(limitGiveUpHold)) {
+		t.Errorf("give-up hold: %+v", s)
 	}
 }

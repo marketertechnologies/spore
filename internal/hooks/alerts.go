@@ -379,8 +379,12 @@ func alertBody(a Alert) string {
 		}
 		at := FormatResumeTime(a.Resume.FireAt)
 		if !a.Resume.ResetAt.IsZero() {
+			reset := resetTime(a.Detail)
+			if reset == "" {
+				reset = FormatResumeTime(a.Resume.ResetAt)
+			}
 			return fmt.Sprintf("usage limit reached (pane %s: %s). Resets %s: spore resumes stopped panes at about %s. "+
-				"Run %s to resume them earlier.", pane, detail, resetTime(a.Detail), at, "`spore fleet nudge --force`")
+				"Run %s to resume them earlier.", pane, detail, reset, at, "`spore fleet nudge --force`")
 		}
 		return fmt.Sprintf("usage limit reached (pane %s: %s). No reset time given: spore retries stopped panes every %d min, next at about %s. "+
 			"Run %s once the limit clears to resume them sooner.", pane, detail, int(LimitRetryEvery.Minutes()), at, nudgeHint)

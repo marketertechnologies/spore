@@ -382,7 +382,7 @@ func sendWakeVerified(session, msg string) (bool, error) {
 	}
 	time.Sleep(wakePasteSettle)
 	for range 2 {
-		if pane, err := capturePane(session); err == nil && menuOnScreen(pane) {
+		if pane, err := capturePane(session); err == nil && menuBlocksEnter(pane, msg) {
 			return false, fmt.Errorf("a selection menu opened in %s before enter; not pressing it", session)
 		}
 		if err := callbudget.Command("tmux", "send-keys", "-t", session, "Enter").Run(); err != nil {
@@ -393,7 +393,7 @@ func sendWakeVerified(session, msg string) (bool, error) {
 		if err != nil {
 			return false, fmt.Errorf("tmux capture-pane: %w", err)
 		}
-		if wakeSubmitted(pane, msg) {
+		if wakeSubmitted(pane, msg) || wakeLandedBeforeMenu(pane, msg) {
 			return true, nil
 		}
 	}
@@ -419,14 +419,49 @@ func wakeSubmitted(pane, msg string) bool {
 	if !ok {
 		return false
 	}
-	frag := alnumOnly(msg)
-	if len(frag) > wakePendingFragLen {
-		frag = frag[:wakePendingFragLen]
-	}
+	frag := wakeFrag(msg)
 	if frag == "" {
 		return true
 	}
 	return !strings.Contains(alnumOnly(region), frag)
+}
+
+func wakeFrag(msg string) string {
+	frag := alnumOnly(msg)
+	if len(frag) > wakePendingFragLen {
+		frag = frag[:wakePendingFragLen]
+	}
+	return frag
+}
+
+// pastedPending reports whether the last prompt line's region holds
+// msg, whatever it looks like: a pasted numbered list ("1. rebase")
+// reads as a menu option to isMenuOption.
+func pastedPending(pane, msg string) bool {
+	lines := strings.Split(pane, "\n")
+	prompt := lastPromptLine(lines)
+	frag := wakeFrag(msg)
+	return prompt != -1 && frag != "" && strings.Contains(alnumOnly(inputRegionAt(lines, prompt)), frag)
+}
+
+// menuBlocksEnter reports whether a selection menu, not the pasted
+// msg, is on screen: Enter there would confirm an option.
+func menuBlocksEnter(pane, msg string) bool {
+	return menuOnScreen(pane) && !pastedPending(pane, msg)
+}
+
+// wakeLandedBeforeMenu reports a wake submitted by Enter that a menu
+// then replaced (the limit menu after a fast 429, a permission
+// prompt): msg left the box and is echoed into the transcript above
+// the menu. Enter went to the input box, since menuBlocksEnter was
+// false just before it.
+func wakeLandedBeforeMenu(pane, msg string) bool {
+	if !menuBlocksEnter(pane, msg) {
+		return false
+	}
+	lines := strings.Split(pane, "\n")
+	frag := wakeFrag(msg)
+	return frag != "" && strings.Contains(alnumOnly(strings.Join(lines[:lastPromptLine(lines)], "\n")), frag)
 }
 
 // wakePendingFragLen bounds the message fragment matched against the
@@ -462,6 +497,10 @@ func lastInputRegion(pane string) (string, bool) {
 	if prompt == -1 || isMenuOption(lines, prompt) {
 		return "", false
 	}
+	return inputRegionAt(lines, prompt), true
+}
+
+func inputRegionAt(lines []string, prompt int) string {
 	var b strings.Builder
 	b.WriteString(lines[prompt])
 	b.WriteString("\n")
@@ -472,7 +511,7 @@ func lastInputRegion(pane string) (string, bool) {
 		b.WriteString(l)
 		b.WriteString("\n")
 	}
-	return b.String(), true
+	return b.String()
 }
 
 func lastPromptLine(lines []string) int {
@@ -491,7 +530,8 @@ var menuOptionRe = regexp.MustCompile(`^\d{1,2}[.)]\s+\S`)
 // isMenuOption reports whether prompt line i is a selection menu's
 // highlighted option: its text is numbered, or a neighbouring line is
 // a numbered option. Text typed into the input box that starts with
-// "1. " reads as a menu too; that only delays a wake, never misfires.
+// "1. " reads as a menu too: sendWakeVerified tells its own pasted
+// text apart (pastedPending), other wakes wait until the box is empty.
 func isMenuOption(lines []string, i int) bool {
 	rest := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(lines[i]), string(inputPromptRune)))
 	if menuOptionRe.MatchString(rest) {
@@ -505,7 +545,6 @@ func isMenuOption(lines []string, i int) bool {
 	return false
 }
 
-// menuOnScreen reports whether the capture ends on a selection menu.
 func menuOnScreen(pane string) bool {
 	lines := strings.Split(pane, "\n")
 	prompt := lastPromptLine(lines)

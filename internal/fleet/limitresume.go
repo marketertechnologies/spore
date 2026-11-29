@@ -81,7 +81,8 @@ func projectSession(project, session string) bool {
 // stoppedOnLimit reports whether a pane still sits where a usage limit
 // left it: on the limit menu, on an API error that is not being
 // retried, or with the limit banner in the last lines above the input
-// box. A pane resumed by hand since shows none of these once it works.
+// box and no later turn (an agent reply or an echoed prompt) below it.
+// A pane resumed by hand since shows none of these once it works.
 func stoppedOnLimit(pane string) bool {
 	if limitMenuShowing(pane) || stoppedOnAPIError(pane) {
 		return true
@@ -96,6 +97,9 @@ func stoppedOnLimit(pane string) bool {
 		seen++
 		if strings.Contains(l, "limit") && strings.Contains(l, "reset") {
 			return true
+		}
+		if strings.HasPrefix(l, "●") || strings.HasPrefix(l, string(inputPromptRune)) {
+			return false
 		}
 	}
 	return false
@@ -299,7 +303,7 @@ func checkRoleLimit(spec RoleSpawnSpec, round int, session, screen string) (bool
 	}
 	now := nowFunc()
 	sched, has := hooks.LoadLimitResume(project)
-	if !has || (!sched.Pending() && !sched.GaveUp) {
+	if !has || (!sched.Pending() && !sched.GiveUpHeld(now)) {
 		if sched, err = hooks.ScheduleLimitResumeFromScreen(project, lastResetLine(screen), now); err != nil {
 			return true, err
 		}
@@ -312,8 +316,10 @@ func checkRoleLimit(spec RoleSpawnSpec, round int, session, screen string) (bool
 		at := "an unknown time"
 		var stamp int64
 		if known {
-			at = hooks.FormatResumeTime(reset)
 			stamp = reset.Unix()
+			if reset.After(now) {
+				at = hooks.FormatResumeTime(reset)
+			}
 		}
 		stateDir := filepath.Join(task.RoleTaskDir(spec.ProjectRoot, spec.Slug), "state")
 		if err := os.MkdirAll(stateDir, 0o755); err != nil {

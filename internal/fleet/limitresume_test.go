@@ -490,3 +490,75 @@ func TestCheckRoleStall_StaleLimitRecordFallsThrough(t *testing.T) {
 		t.Errorf("stale record kept: %+v", left)
 	}
 }
+
+func TestStoppedOnLimit_LaterTurnClearsBanner(t *testing.T) {
+	banner := "● Working on it\n  ⎿  You've hit your limit · resets 1am (UTC)\n\n"
+	box := "────────\n❯ \n────────\n"
+	cases := map[string]bool{
+		banner + box: true,
+		banner + "❯ continue\n\n● Done.\n\n" + box:     false,
+		banner + "● Done.\n\n" + box:                   false,
+		"● You've hit your limit · resets 1am\n" + box: true,
+	}
+	for screen, want := range cases {
+		if got := stoppedOnLimit(screen); got != want {
+			t.Errorf("stoppedOnLimit(%q) = %v, want %v", screen, got, want)
+		}
+	}
+}
+
+func TestWakeMenuChecksTellPastedListFromMenu(t *testing.T) {
+	msg := "1. rebase onto main\n2. rerun tests"
+	pasted := "● Done.\n\n────────\n❯ 1. rebase onto main\n  2. rerun tests\n────────\n  ? for shortcuts"
+	if !menuOnScreen(pasted) {
+		t.Fatal("fixture: a pasted numbered list should read as a menu option")
+	}
+	if menuBlocksEnter(pasted, msg) {
+		t.Error("the pasted numbered list blocked Enter")
+	}
+	if wakeSubmitted(pasted, msg) {
+		t.Error("pending pasted list read as submitted")
+	}
+	if !menuBlocksEnter(limitMenuScreen, msg) || !menuBlocksEnter(askQuestionScreen, NudgeMessage) {
+		t.Error("a real menu did not block Enter")
+	}
+
+	landed := "❯ " + NudgeMessage + "\n\n" + strings.TrimPrefix(limitMenuScreen, "❯ fix the tests\n\n")
+	if !wakeLandedBeforeMenu(landed, NudgeMessage) {
+		t.Error("wake echoed above a limit menu that opened after Enter not counted as delivered")
+	}
+	if wakeLandedBeforeMenu(limitMenuScreen, NudgeMessage) {
+		t.Error("a menu with no echoed wake counted as delivered")
+	}
+	if wakeLandedBeforeMenu(inputBoxScreen, "fix the tests") {
+		t.Error("no menu, but counted as landed before one")
+	}
+}
+
+func TestCheckRoleStall_OldGiveUpRearmsFromScreen(t *testing.T) {
+	root, _ := livenessFixture(t)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	f := stubPanes(t)
+	ns := &nudgeStub{screens: map[string]string{}}
+	stubResumeSeams(t, ns)
+	prevFailed := resumeFailed
+	resumeFailed = func() ([]hooks.FailedPane, error) { return nil, nil }
+	t.Cleanup(func() { resumeFailed = prevFailed })
+
+	spec := EngineerSpec(root, "demo")
+	session, _ := spec.SessionName()
+	f.now = time.Date(2026, 11, 29, 0, 30, 0, 0, time.UTC)
+	old := f.now.Add(-72 * time.Hour)
+	if err := hooks.SaveLimitResume("demo-project", hooks.LimitResume{FireAt: old, Scheduled: old, FiredAt: old, GaveUp: true}); err != nil {
+		t.Fatal(err)
+	}
+	f.panes[session] = &paneProbe{Exists: true, Command: "claude", Created: f.now, Content: limitMenuScreen}
+	ns.screens[session] = limitMenuScreen
+	if err := checkRoleStall(spec, 0, task.EngineerResponsePath(root, "demo", 1), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	s, ok := hooks.LoadLimitResume("demo-project")
+	if !ok || s.GaveUp || !s.Pending() {
+		t.Errorf("schedule after an expired give-up = %+v %v, want a fresh pending resume", s, ok)
+	}
+}

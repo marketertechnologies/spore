@@ -2,7 +2,6 @@ package hooks
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -50,9 +49,14 @@ type LimitResume struct {
 	GaveUp    bool      `json:"gave_up,omitempty"`
 }
 
-// Pending reports whether the resume has yet to fire.
 func (s LimitResume) Pending() bool {
 	return s.FiredAt.IsZero() && !s.GaveUp
+}
+
+// GiveUpHeld reports whether a given-up incident still blocks a new
+// resume at now (see limitGiveUpHold).
+func (s LimitResume) GiveUpHeld(now time.Time) bool {
+	return s.GaveUp && now.Sub(s.FiredAt) < limitGiveUpHold
 }
 
 // limitRestopWindow is how long after a resume fired a new limit report
@@ -223,18 +227,6 @@ func SaveLimitResume(project string, s LimitResume) error {
 	return os.Rename(tmp, path)
 }
 
-// ClearLimitResume drops project's resume state.
-func ClearLimitResume(project string) error {
-	path, err := limitResumePath(project)
-	if err != nil {
-		return err
-	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return nil
-}
-
 // lockLimitResume serialises every read-modify-write of project's
 // schedule: the StopFailure hook of a pane woken by the reconcile tick
 // re-arms it while that tick is still running.
@@ -293,7 +285,7 @@ func scheduleLimitResume(project string, reset time.Time, ok bool, now time.Time
 	cur, has := LoadLimitResume(project)
 	newReset := ok && reset.After(now) && (!has || !cur.ResetAt.Equal(reset))
 	if has && !newReset {
-		if cur.GaveUp && now.Sub(cur.FiredAt) < limitGiveUpHold {
+		if cur.GiveUpHeld(now) {
 			return cur, nil
 		}
 		if cur.Pending() && !cur.Firing && cur.FireAt.After(now) {
@@ -341,6 +333,9 @@ func scheduleLimitResume(project string, reset time.Time, ok bool, now time.Time
 // out, so a concurrent pass sees nothing due and a pass that dies
 // mid-fire is retried later. ok is false when nothing is due.
 func ClaimLimitResume(project string, now time.Time) (LimitResume, bool, error) {
+	if s, has := LoadLimitResume(project); !has || !s.Pending() || s.FireAt.After(now) {
+		return LimitResume{}, false, nil
+	}
 	unlock, err := lockLimitResume(project)
 	if err != nil {
 		return LimitResume{}, false, err

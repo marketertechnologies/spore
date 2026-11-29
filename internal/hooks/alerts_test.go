@@ -243,3 +243,12 @@ func TestStopFailure_RequeuesOnlyItsSession(t *testing.T) {
 		t.Errorf("s2's turn touched: %v", got)
 	}
 }
+
+func TestAlertBody_RetryRestopWithoutResetClause(t *testing.T) {
+	reset := time.Date(2026, 11, 29, 1, 0, 0, 0, time.UTC)
+	body := alertBody(Alert{Kind: AlertUsageLimit, Session: "spore/p/w", Detail: "429 Too Many Requests",
+		Resume: LimitResume{ResetAt: reset, FireAt: reset.Add(3 * time.Minute)}})
+	if strings.Contains(body, "Resets :") || !strings.Contains(body, "Resets "+FormatResumeTime(reset)) {
+		t.Errorf("body: %q", body)
+	}
+}
