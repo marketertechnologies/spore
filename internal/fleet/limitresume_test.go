@@ -524,14 +524,19 @@ func TestWakeMenuChecksTellPastedListFromMenu(t *testing.T) {
 	}
 
 	landed := "❯ " + NudgeMessage + "\n\n" + strings.TrimPrefix(limitMenuScreen, "❯ fix the tests\n\n")
-	if !wakeLandedBeforeMenu(landed, NudgeMessage) {
+	before := echoCount(inputBoxScreen, NudgeMessage)
+	if !wakeLandedBeforeMenu(landed, NudgeMessage, before) {
 		t.Error("wake echoed above a limit menu that opened after Enter not counted as delivered")
 	}
-	if wakeLandedBeforeMenu(limitMenuScreen, NudgeMessage) {
+	if wakeLandedBeforeMenu(limitMenuScreen, NudgeMessage, before) {
 		t.Error("a menu with no echoed wake counted as delivered")
 	}
-	if wakeLandedBeforeMenu(inputBoxScreen, "fix the tests") {
+	if wakeLandedBeforeMenu(inputBoxScreen, "fix the tests", 0) {
 		t.Error("no menu, but counted as landed before one")
+	}
+	earlier := "❯ " + NudgeMessage + "\n\n● Resumed.\n\n────────\n❯ \n────────\n"
+	if wakeLandedBeforeMenu(landed, NudgeMessage, echoCount(earlier, NudgeMessage)) {
+		t.Error("an echo of an earlier identical wake counted as this wake's delivery")
 	}
 }
 
@@ -560,5 +565,30 @@ func TestCheckRoleStall_OldGiveUpRearmsFromScreen(t *testing.T) {
 	s, ok := hooks.LoadLimitResume("demo-project")
 	if !ok || s.GaveUp || !s.Pending() {
 		t.Errorf("schedule after an expired give-up = %+v %v, want a fresh pending resume", s, ok)
+	}
+}
+
+func TestResumeLimitedPanes_KeepsRecordRewrittenByRestop(t *testing.T) {
+	root, s, now := limitFixture(t)
+	sched, _ := hooks.LoadLimitResume("lp")
+	*now = sched.FireAt
+	inner := resumeSend
+	resumeSend = func(target, msg string) (bool, error) {
+		ok, err := inner(target, msg)
+		if target == "%1" {
+			if err := hooks.RecordFailedPane(hooks.FailedPane{Kind: hooks.AlertUsageLimit, PaneID: "%1",
+				Session: "spore-role/lp/t/engineer", Project: "lp", Ts: now.Add(time.Second)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return ok, err
+	}
+	resumeLimitedPanes(root)
+	if len(s.sent) == 0 {
+		t.Fatal("nothing woken")
+	}
+	recs, err := hooks.FailedPanes()
+	if err != nil || len(recs) != 1 || recs[0].PaneID != "%1" || !recs[0].Ts.Equal(now.Add(time.Second)) {
+		t.Errorf("records after tick = %+v %v; want the re-stop's fresh record", recs, err)
 	}
 }

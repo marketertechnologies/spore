@@ -294,9 +294,22 @@ func FailedPanes() ([]FailedPane, error) {
 	return out, nil
 }
 
-// Forget drops the pane's failed record.
+// Forget drops the pane's failed record, but only the one fp was
+// loaded from: a pane re-stopped since (its StopFailure rewrote the
+// file with a new Ts) keeps the fresh record.
 func (fp FailedPane) Forget() error {
 	if fp.path == "" {
+		return nil
+	}
+	b, err := os.ReadFile(fp.path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var cur FailedPane
+	if json.Unmarshal(b, &cur) == nil && !cur.Ts.Equal(fp.Ts) {
 		return nil
 	}
 	if err := os.Remove(fp.path); err != nil && !os.IsNotExist(err) {

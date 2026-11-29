@@ -377,6 +377,7 @@ func sendWakeVerified(session, msg string) (bool, error) {
 	if !hasInputPrompt(pane) {
 		return false, nil
 	}
+	echoed := echoCount(pane, msg)
 	if err := callbudget.Command("tmux", "send-keys", "-t", session, "-l", "--", msg).Run(); err != nil {
 		return false, fmt.Errorf("tmux send-keys text: %w", err)
 	}
@@ -393,7 +394,7 @@ func sendWakeVerified(session, msg string) (bool, error) {
 		if err != nil {
 			return false, fmt.Errorf("tmux capture-pane: %w", err)
 		}
-		if wakeSubmitted(pane, msg) || wakeLandedBeforeMenu(pane, msg) {
+		if wakeSubmitted(pane, msg) || wakeLandedBeforeMenu(pane, msg, echoed) {
 			return true, nil
 		}
 	}
@@ -452,16 +453,27 @@ func menuBlocksEnter(pane, msg string) bool {
 
 // wakeLandedBeforeMenu reports a wake submitted by Enter that a menu
 // then replaced (the limit menu after a fast 429, a permission
-// prompt): msg left the box and is echoed into the transcript above
-// the menu. Enter went to the input box, since menuBlocksEnter was
-// false just before it.
-func wakeLandedBeforeMenu(pane, msg string) bool {
-	if !menuBlocksEnter(pane, msg) {
-		return false
+// prompt): msg left the box and the transcript above the menu echoes
+// it more often than the before count taken ahead of the paste, so an
+// echo of an earlier identical wake does not count. Enter went to the
+// input box, since menuBlocksEnter was false just before it.
+func wakeLandedBeforeMenu(pane, msg string, before int) bool {
+	return menuBlocksEnter(pane, msg) && echoCount(pane, msg) > before
+}
+
+// echoCount counts msg's fragment in the transcript above the last
+// prompt line.
+func echoCount(pane, msg string) int {
+	frag := wakeFrag(msg)
+	if frag == "" {
+		return 0
 	}
 	lines := strings.Split(pane, "\n")
-	frag := wakeFrag(msg)
-	return frag != "" && strings.Contains(alnumOnly(strings.Join(lines[:lastPromptLine(lines)], "\n")), frag)
+	prompt := lastPromptLine(lines)
+	if prompt == -1 {
+		prompt = len(lines)
+	}
+	return strings.Count(alnumOnly(strings.Join(lines[:prompt], "\n")), frag)
 }
 
 // wakePendingFragLen bounds the message fragment matched against the

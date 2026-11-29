@@ -252,3 +252,28 @@ func TestAlertBody_RetryRestopWithoutResetClause(t *testing.T) {
 		t.Errorf("body: %q", body)
 	}
 }
+
+func TestFailedPaneForget_KeepsRewrittenRecord(t *testing.T) {
+	setupAlerts(t, "proj")
+	ts := time.Date(2026, 11, 29, 1, 0, 0, 0, time.UTC)
+	if err := RecordFailedPane(FailedPane{Kind: AlertUsageLimit, PaneID: "%7", Project: "proj", Ts: ts}); err != nil {
+		t.Fatal(err)
+	}
+	loaded, _ := FailedPanes()
+	if err := RecordFailedPane(FailedPane{Kind: AlertUsageLimit, PaneID: "%7", Project: "proj", Ts: ts.Add(time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := loaded[0].Forget(); err != nil {
+		t.Fatal(err)
+	}
+	fresh, _ := FailedPanes()
+	if len(fresh) != 1 {
+		t.Fatalf("rewritten record dropped: %+v", fresh)
+	}
+	if err := fresh[0].Forget(); err != nil {
+		t.Fatal(err)
+	}
+	if left, _ := FailedPanes(); len(left) != 0 {
+		t.Errorf("loaded record not dropped: %+v", left)
+	}
+}
