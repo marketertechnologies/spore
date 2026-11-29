@@ -103,9 +103,11 @@ func StopFailure(in StopFailureInput) error {
 	}
 	a := Alert{Kind: kind, Project: project, PaneID: os.Getenv("TMUX_PANE"), Detail: in.LastAssistantMessage}
 	if kind == AlertUsageLimit {
-		s, err := ScheduleLimitResume(project, in.LastAssistantMessage, alertNow())
-		errs = append(errs, err)
-		a.Resume = s
+		if s, err := ScheduleLimitResume(project, in.LastAssistantMessage, alertNow()); err != nil {
+			errs = append(errs, err)
+		} else if s.Pending() {
+			a.Resume = s
+		}
 	}
 	if a.PaneID != "" {
 		a.Session = paneSession(a.PaneID)

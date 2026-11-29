@@ -191,8 +191,8 @@ func TestResumeLimitedPanes_FiresOnceDue(t *testing.T) {
 	if len(s.sent) != 2 || !strings.HasPrefix(s.sent[0], "%1: ") || !strings.HasPrefix(s.sent[1], "spore/lp/w1: ") {
 		t.Errorf("sent %v; want the recorded pane, then the screen-scanned one (not the other project)", s.sent)
 	}
-	if _, ok := hooks.LoadLimitResume("lp"); ok {
-		t.Error("schedule kept after every pane resumed")
+	if cur, ok := hooks.LoadLimitResume("lp"); !ok || cur.Pending() || cur.FiredAt.IsZero() {
+		t.Errorf("resume after every pane woke = %+v %v; want kept as spent", cur, ok)
 	}
 	if left, _ := hooks.FailedPanes(); len(left) != 0 {
 		t.Errorf("records left: %+v", left)
@@ -223,8 +223,8 @@ func TestResumeLimitedPanes_RetriesStuckPanesThenGivesUp(t *testing.T) {
 	}
 	*now = sched.FireAt
 	resumeLimitedPanes(root)
-	if _, ok := hooks.LoadLimitResume("lp"); ok {
-		t.Error("schedule kept past the retry cap")
+	if cur, ok := hooks.LoadLimitResume("lp"); !ok || !cur.GaveUp {
+		t.Errorf("resume past the retry cap = %+v %v; want given up", cur, ok)
 	}
 	if evs := firedEvents(t); evs[len(evs)-1].Detail != "gave up" {
 		t.Errorf("last fired event = %+v", evs[len(evs)-1])
@@ -356,10 +356,113 @@ func TestResumeLimitedPanes_GivesUpPastRetryCapWithoutWaking(t *testing.T) {
 	if len(s.keys)+len(s.sent) != 0 {
 		t.Errorf("woke past the cap: keys %v sent %v", s.keys, s.sent)
 	}
-	if _, ok := hooks.LoadLimitResume("lp"); ok {
-		t.Error("schedule kept past the cap")
+	if cur, ok := hooks.LoadLimitResume("lp"); !ok || !cur.GaveUp {
+		t.Errorf("resume past the cap = %+v %v; want given up", cur, ok)
 	}
 	if evs := firedEvents(t); len(evs) != 1 || evs[0].Detail != "gave up" {
 		t.Errorf("fired events = %+v", evs)
+	}
+}
+
+// C1.1: a pane refused again after every wake ends in a give-up instead
+// of being woken every 30 minutes forever.
+func TestResumeLimitedPanes_RestopLoopGivesUp(t *testing.T) {
+	root, _, now := limitFixture(t)
+	s, _ := hooks.LoadLimitResume("lp")
+	*now = s.FireAt
+	for i := 0; i < hooks.LimitRetryMax+2; i++ {
+		resumeLimitedPanes(root)
+		cur, _ := hooks.LoadLimitResume("lp")
+		if cur.GaveUp {
+			if evs := firedEvents(t); evs[len(evs)-1].Detail != "gave up" {
+				t.Errorf("last event = %+v", evs[len(evs)-1])
+			}
+			return
+		}
+		// The woken pane is refused again seconds after the pass.
+		*now = now.Add(5 * time.Second)
+		if _, err := hooks.ScheduleLimitResume("lp", "API Error: Server is temporarily limiting requests", *now); err != nil {
+			t.Fatal(err)
+		}
+		if err := hooks.RecordFailedPane(hooks.FailedPane{Kind: hooks.AlertUsageLimit, PaneID: "%1",
+			Session: "spore-role/lp/t/engineer", Project: "lp", Ts: *now}); err != nil {
+			t.Fatal(err)
+		}
+		cur, _ = hooks.LoadLimitResume("lp")
+		*now = cur.FireAt
+	}
+	t.Fatal("never gave up")
+}
+
+// C1.3: a recorded pane resumed by hand is not typed into.
+func TestResumeLimitedPanes_SkipsRecordOfWorkingPane(t *testing.T) {
+	root, s, now := limitFixture(t)
+	s.screens["%1"] = inputBoxScreen
+	*now = time.Date(2026, 11, 29, 1, 6, 0, 0, time.UTC)
+	resumeLimitedPanes(root)
+	for _, m := range s.sent {
+		if strings.HasPrefix(m, "%1: ") {
+			t.Errorf("woke a working pane: %v", s.sent)
+		}
+	}
+	if left, _ := hooks.FailedPanes(); len(left) != 0 {
+		t.Errorf("stale record kept: %+v", left)
+	}
+}
+
+// C1.2: the operator's nudge hours after the reset is not skipped as
+// "resets tomorrow" because the old banner is still on screen.
+func TestNudge_OldBannerAfterResetIsNotSkipped(t *testing.T) {
+	past := time.Now().Add(-3 * time.Hour).UTC().Format("3:04pm")
+	s := &nudgeStub{
+		sessions:    []string{"spore/p/w1"},
+		screens:     map[string]string{"spore/p/w1": strings.Replace(limitMenuScreen, "resets 1am (UTC)", "resets "+past+" (UTC)", 1)},
+		afterEscape: map[string]string{"spore/p/w1": inputBoxScreen},
+	}
+	stubNudge(t, s)
+	res, err := Nudge(false, false)
+	if err != nil || len(res.Nudged) != 1 {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+}
+
+// C1.7: agent output naming a clock time is not the limit's reset.
+func TestLastResetLineNeedsTheLimit(t *testing.T) {
+	screen := "  ⎿  You've hit your limit · resets 1am (UTC)\n● The cache resets at 23:00 nightly.\n"
+	if got := lastResetLine(screen); !strings.Contains(got, "1am") {
+		t.Errorf("lastResetLine = %q", got)
+	}
+}
+
+// C1.5: a leftover record of a pane resumed by hand does not mask a
+// later real stall.
+func TestCheckRoleStall_StaleLimitRecordFallsThrough(t *testing.T) {
+	root, inbox := livenessFixture(t)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	f := stubPanes(t)
+	ns := &nudgeStub{screens: map[string]string{}}
+	stubResumeSeams(t, ns)
+	prevFailed := resumeFailed
+	resumeFailed = hooks.FailedPanes
+	t.Cleanup(func() { resumeFailed = prevFailed })
+	spec := EngineerSpec(root, "demo")
+	session, _ := spec.SessionName()
+	if err := hooks.RecordFailedPane(hooks.FailedPane{Kind: hooks.AlertUsageLimit, PaneID: "%5", Session: session, Project: "demo-project", Ts: f.now}); err != nil {
+		t.Fatal(err)
+	}
+	f.panes[session] = &paneProbe{Exists: true, Command: "claude", Created: f.now, Content: "idle work\n───\n❯ \n───"}
+	expected := task.EngineerResponsePath(root, "demo", 1)
+	for _, d := range []time.Duration{0, 25 * time.Minute} {
+		f.now = f.now.Add(d)
+		if err := checkRoleStall(spec, 0, expected, 20*time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bodies := envBodies(t, inbox)
+	if len(bodies) != 1 || !strings.Contains(bodies[0], "stalled") {
+		t.Errorf("notices = %q, want a stall", bodies)
+	}
+	if left, _ := hooks.FailedPanes(); len(left) != 0 {
+		t.Errorf("stale record kept: %+v", left)
 	}
 }

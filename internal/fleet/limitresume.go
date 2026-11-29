@@ -78,9 +78,34 @@ func projectSession(project, session string) bool {
 	return strings.HasPrefix(session, "spore/"+project+"/") || strings.HasPrefix(session, "spore-role/"+project+"/")
 }
 
+// stoppedOnLimit reports whether a pane still sits where a usage limit
+// left it: on the limit menu, on an API error that is not being
+// retried, or with the limit banner in the last lines above the input
+// box. A pane resumed by hand since shows none of these once it works.
+func stoppedOnLimit(pane string) bool {
+	if limitMenuShowing(pane) || stoppedOnAPIError(pane) {
+		return true
+	}
+	lines := strings.Split(strings.TrimRight(transcriptPart(pane), "\n"), "\n")
+	seen := 0
+	for i := len(lines) - 1; i >= 0 && seen < 8; i-- {
+		l := strings.ToLower(strings.TrimSpace(lines[i]))
+		if l == "" {
+			continue
+		}
+		seen++
+		if strings.Contains(l, "limit") && strings.Contains(l, "reset") {
+			return true
+		}
+	}
+	return false
+}
+
 // limitTargets lists project's panes stopped on the usage limit: the
-// StopFailure records, then any other project session whose screen
-// shows the limit menu (a pane started before the hook was bound).
+// StopFailure records whose pane is still stopped (a record of a pane
+// resumed by hand is dropped), then any other project session whose
+// screen shows the limit menu (a pane started before the hook was
+// bound).
 func limitTargets(project string) []limitTarget {
 	var out []limitTarget
 	seen := map[string]bool{}
@@ -96,6 +121,14 @@ func limitTargets(project string) []limitTarget {
 			continue
 		}
 		seen[session] = true
+		pane, err := resumeCapture(r.PaneID)
+		if err != nil {
+			continue
+		}
+		if !stoppedOnLimit(pane) {
+			_ = r.Forget()
+			continue
+		}
 		out = append(out, limitTarget{target: r.PaneID, session: session, rec: &r})
 	}
 	sessions, _ := resumeSessions()
@@ -111,22 +144,28 @@ func limitTargets(project string) []limitTarget {
 }
 
 // resumeLimitedPanes is the reconcile tick's half of the usage-limit
-// resume: once project's persisted schedule is due it resumes every
-// stopped pane. A pane that hits the limit again re-arms the schedule
-// through its StopFailure hook; a pane that could not be woken keeps a
-// retry LimitRetryEvery out, up to LimitRetryMax.
+// resume: once project's persisted resume is due, the pass that claims
+// it wakes every stopped pane. All woken: the resume is kept as spent
+// (FiredAt), so a pane that re-stops right after counts as a retry. A
+// pane that could not be woken: a retry LimitRetryEvery out. Past
+// LimitRetryMax the incident is marked given up and the coordinator
+// told. A StopFailure that re-armed the resume while the pass ran wins
+// over the pass's own update.
 func resumeLimitedPanes(projectRoot string) {
 	project, err := task.ProjectName(projectRoot)
 	if err != nil {
 		return
 	}
-	s, ok := hooks.LoadLimitResume(project)
 	now := nowFunc()
-	if !ok || now.Before(s.FireAt) {
+	s, ok, err := hooks.ClaimLimitResume(project, now)
+	if err != nil || !ok {
 		return
 	}
+	next := s
+	next.Firing = false
 	if s.Retries >= hooks.LimitRetryMax {
-		if ok, _ := hooks.ReplaceLimitResume(project, s, nil); ok {
+		next.GaveUp, next.FiredAt = true, now
+		if ok, _ := hooks.ReplaceLimitResume(project, s, next); ok {
 			giveUpLimitResume(projectRoot, "panes re-stopped after every resume")
 			task.RecordEvent(projectRoot, events.Event{Kind: events.LimitResumeFired, Detail: "gave up",
 				Fields: map[string]string{"retries": strconv.Itoa(s.Retries)}})
@@ -163,18 +202,17 @@ func resumeLimitedPanes(projectRoot string) {
 		fields["reset"] = s.ResetAt.UTC().Format(time.RFC3339)
 	}
 	detail := "resumed"
-	var next *hooks.LimitResume
 	switch {
 	case len(failed) == 0:
+		next.FiredAt = now
 	case s.Retries+1 >= hooks.LimitRetryMax:
+		next.GaveUp, next.FiredAt = true, now
 		detail = "gave up"
 	default:
-		n := s
-		n.Retries++
-		n.FireAt = now.Add(hooks.LimitRetryEvery)
-		next = &n
+		next.Retries++
+		next.FireAt = now.Add(hooks.LimitRetryEvery)
 		detail = "retry"
-		fields["next"] = n.FireAt.UTC().Format(time.RFC3339)
+		fields["next"] = next.FireAt.UTC().Format(time.RFC3339)
 	}
 	replaced, err := hooks.ReplaceLimitResume(project, s, next)
 	switch {
@@ -194,54 +232,66 @@ func giveUpLimitResume(projectRoot, why string) {
 }
 
 // paneResetTime is when the usage limit that stopped a pane resets:
-// read from its screen, else from the project's pending resume. ok is
-// false when neither knows.
+// the project's recorded reset for a pending incident or one still
+// ahead (the hook parsed it from a fresh banner), else the banner
+// still on the pane's screen.
+// ok is false when neither knows.
 func paneResetTime(project, screen string, now time.Time) (time.Time, bool) {
-	if t, ok := hooks.ParseResetTime(lastResetLine(screen, now), now); ok {
-		return t, true
-	}
-	if s, ok := hooks.LoadLimitResume(project); ok && !s.ResetAt.IsZero() {
+	if s, ok := hooks.LoadLimitResume(project); ok && !s.ResetAt.IsZero() && (s.Pending() || s.ResetAt.After(now)) {
 		return s.ResetAt, true
 	}
-	return time.Time{}, false
+	return hooks.ParseScreenResetTime(lastResetLine(screen), now)
 }
 
-// lastResetLine is the last screen line with a parsable reset time, so
-// an older banner higher in the transcript does not win and a menu
-// option such as "Stop and wait for limit to reset" is passed over.
-// "" when no line has one.
-func lastResetLine(screen string, now time.Time) string {
+// lastResetLine is the last screen line that names the limit and a
+// parsable reset time, so an older banner higher in the transcript
+// does not win, a menu option such as "Stop and wait for limit to
+// reset" is passed over, and agent output like "the cache resets at
+// 23:00" is not read as the limit's reset. "" when no line has one.
+func lastResetLine(screen string) string {
 	lines := strings.Split(screen, "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
-		if _, ok := hooks.ParseResetTime(lines[i], now); ok {
+		if !strings.Contains(strings.ToLower(lines[i]), "limit") {
+			continue
+		}
+		if _, ok := hooks.ParseScreenResetTime(lines[i], time.Now()); ok {
 			return lines[i]
 		}
 	}
 	return ""
 }
 
-// limitRecorded reports whether session has a live usage-limit record
-// from the StopFailure hook.
-func limitRecorded(session string) bool {
+// liveLimitRecord returns session's usage-limit record from the
+// StopFailure hook, if any.
+func liveLimitRecord(session string) (hooks.FailedPane, bool) {
 	recs, _ := resumeFailed()
 	for _, r := range recs {
 		if r.Kind == hooks.AlertUsageLimit && r.Session == session {
-			return true
+			return r, true
 		}
 	}
-	return false
+	return hooks.FailedPane{}, false
 }
 
 // checkRoleLimit is the stall detector's usage-limit branch. A role
-// pane on the limit menu, or with a live limit record, is waiting, not
-// stalled: the coordinator is told once per reset "waiting for usage
-// limit, resets at X" and no stall notice follows. A pane the hook
-// missed gets a schedule from its screen. Once the project's resume is
-// due the pane goes through resumePane. handled is false when the pane
-// is not on a usage limit.
+// pane on the limit menu, or with a live limit record and a screen
+// still stopped, is waiting, not stalled: the coordinator is told once
+// per reset "waiting for usage limit, resets at X" and no stall notice
+// follows. A record whose pane works again is dropped and the stall
+// check runs as usual. A pane the hook missed gets a resume from its
+// screen; a given-up incident is not re-armed. Once the project's
+// resume is due the pane goes through resumePane. handled is false
+// when the pane is not on a usage limit.
 func checkRoleLimit(spec RoleSpawnSpec, round int, session, screen string) (bool, error) {
-	if !limitMenuShowing(screen) && !limitRecorded(session) {
-		return false, nil
+	if !limitMenuShowing(screen) {
+		rec, has := liveLimitRecord(session)
+		if !has {
+			return false, nil
+		}
+		if !stoppedOnLimit(screen) {
+			_ = rec.Forget()
+			return false, nil
+		}
 	}
 	project, err := task.ProjectName(spec.ProjectRoot)
 	if err != nil {
@@ -249,10 +299,13 @@ func checkRoleLimit(spec RoleSpawnSpec, round int, session, screen string) (bool
 	}
 	now := nowFunc()
 	sched, has := hooks.LoadLimitResume(project)
-	if !has {
-		if sched, err = hooks.ScheduleLimitResume(project, lastResetLine(screen, now), now); err != nil {
+	if !has || (!sched.Pending() && !sched.GaveUp) {
+		if sched, err = hooks.ScheduleLimitResumeFromScreen(project, lastResetLine(screen), now); err != nil {
 			return true, err
 		}
+	}
+	if sched.GaveUp {
+		return true, nil
 	}
 	if now.Before(sched.FireAt) {
 		reset, known := paneResetTime(project, screen, now)

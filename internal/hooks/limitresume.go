@@ -29,19 +29,39 @@ const LimitRetryEvery = 30 * time.Minute
 // schedule is dropped and the operator resumes by hand.
 const LimitRetryMax = 48
 
-// resetSlack lets a reset time read from a screen shortly after the
-// reset still count as today's instead of rolling to tomorrow.
+// resetSlack lets a date-less reset time slightly in the past still
+// count as today's instead of rolling to tomorrow.
 const resetSlack = 2 * time.Hour
 
-// LimitResume is a project's pending usage-limit resume, persisted so a
+// LimitResume is a project's usage-limit resume state, persisted so a
 // coordinator respawn or a reconcile pass in a new process fires it.
-// ResetAt is zero when the banner had no parsable reset time.
+// ResetAt is zero when the banner had no parsable reset time. It is
+// pending until FiredAt or GaveUp is set; the spent record is kept so
+// a pane that re-stops right after its wake counts as a retry of the
+// same incident instead of starting a fresh one. Firing is set while a
+// reconcile pass is waking panes.
 type LimitResume struct {
 	ResetAt   time.Time `json:"reset_at,omitzero"`
 	FireAt    time.Time `json:"fire_at"`
 	Retries   int       `json:"retries,omitempty"`
 	Scheduled time.Time `json:"scheduled"`
+	Firing    bool      `json:"firing,omitempty"`
+	FiredAt   time.Time `json:"fired_at,omitzero"`
+	GaveUp    bool      `json:"gave_up,omitempty"`
 }
+
+// Pending reports whether the resume has yet to fire.
+func (s LimitResume) Pending() bool {
+	return s.FiredAt.IsZero() && !s.GaveUp
+}
+
+// limitRestopWindow is how long after a resume fired a new limit report
+// still counts as that resume failing (a retry of the same incident).
+const limitRestopWindow = 15 * time.Minute
+
+// limitGiveUpHold is how long a given-up incident stays given up: a
+// report without a new future reset in that time does not re-arm it.
+const limitGiveUpHold = 24 * time.Hour
 
 // limitJitter spreads resumes over a few minutes past the reset so
 // every pane on the host does not hit the API in the same second.
@@ -68,6 +88,19 @@ var months = map[string]time.Month{
 // resetSlack in the past) is taken. A zone that does not load fails
 // the parse: guessing it could resume hours early or late.
 func ParseResetTime(text string, now time.Time) (time.Time, bool) {
+	return parseResetTime(text, now, false)
+}
+
+// ParseScreenResetTime is ParseResetTime for a banner read off a pane's
+// screen, which may be hours old: a date-less clock time resolves to
+// its occurrence nearest now, past or future. Limit windows are hours
+// long, so a "resets 1am" still on screen at 04:00 is this morning's
+// reset, not tomorrow's.
+func ParseScreenResetTime(text string, now time.Time) (time.Time, bool) {
+	return parseResetTime(text, now, true)
+}
+
+func parseResetTime(text string, now time.Time, nearest bool) (time.Time, bool) {
 	clause := resetTime(text)
 	if clause == "" {
 		return time.Time{}, false
@@ -127,6 +160,14 @@ func ParseResetTime(text string, now time.Time) (time.Time, bool) {
 		return t, true
 	}
 	t := time.Date(base.Year(), base.Month(), base.Day(), hour, minute, 0, 0, loc)
+	if nearest {
+		for _, c := range []time.Time{t.AddDate(0, 0, -1), t.AddDate(0, 0, 1)} {
+			if c.Sub(now).Abs() < t.Sub(now).Abs() {
+				t = c
+			}
+		}
+		return t, true
+	}
 	if t.Before(now.Add(-resetSlack)) {
 		t = t.AddDate(0, 0, 1)
 	}
@@ -145,7 +186,7 @@ func limitResumePath(project string) (string, error) {
 	return filepath.Join(root, project, "limit-resume.json"), nil
 }
 
-// LoadLimitResume returns project's pending resume, if any.
+// LoadLimitResume returns project's resume state, if any.
 func LoadLimitResume(project string) (LimitResume, bool) {
 	path, err := limitResumePath(project)
 	if err != nil {
@@ -182,7 +223,7 @@ func SaveLimitResume(project string, s LimitResume) error {
 	return os.Rename(tmp, path)
 }
 
-// ClearLimitResume drops project's pending resume.
+// ClearLimitResume drops project's resume state.
 func ClearLimitResume(project string) error {
 	path, err := limitResumePath(project)
 	if err != nil {
@@ -220,44 +261,73 @@ func lockLimitResume(project string) (func(), error) {
 }
 
 // ScheduleLimitResume records that project's panes stopped on a usage
-// limit whose banner reads text, and returns the resume it set. Every
-// stopped pane reports the same incident, so a pending resume still
-// ahead for the same reset time (or, for an unparsed banner, any
-// resume still ahead) is kept as is: re-jittering it on each report
-// would push it later. A report after the pending resume came due is a
-// pane that re-stopped after being woken: it arms a fresh retry,
-// counted against LimitRetryMax.
+// limit whose banner (from the StopFailure hook) reads text, and
+// returns the resume state it left.
 func ScheduleLimitResume(project, text string, now time.Time) (LimitResume, error) {
+	reset, ok := ParseResetTime(text, now)
+	return scheduleLimitResume(project, reset, ok, now)
+}
+
+// ScheduleLimitResumeFromScreen is ScheduleLimitResume for a banner
+// line read off a pane's screen (see ParseScreenResetTime).
+func ScheduleLimitResumeFromScreen(project, line string, now time.Time) (LimitResume, error) {
+	reset, ok := ParseScreenResetTime(line, now)
+	return scheduleLimitResume(project, reset, ok, now)
+}
+
+// scheduleLimitResume arms a resume. Every stopped pane reports the
+// same incident, so a pending resume still ahead for the same reset
+// (or, for an unparsed banner, any pending resume still ahead) is kept
+// as is: re-jittering it on each report would push it later. A report
+// while a pass is firing, or soon after one fired, or once the pending
+// resume came due, is a pane that re-stopped after its wake: it arms a
+// retry LimitRetryEvery out and counts against LimitRetryMax, unless
+// the banner names a new reset still ahead. A given-up incident stays
+// given up for limitGiveUpHold unless such a new reset arrives.
+func scheduleLimitResume(project string, reset time.Time, ok bool, now time.Time) (LimitResume, error) {
 	unlock, err := lockLimitResume(project)
 	if err != nil {
 		return LimitResume{}, err
 	}
 	defer unlock()
-	reset, ok := ParseResetTime(text, now)
 	cur, has := LoadLimitResume(project)
-	if has && cur.FireAt.After(now) && (!ok || cur.ResetAt.Equal(reset)) {
-		return cur, nil
-	}
-	s := LimitResume{Scheduled: now}
-	source := "retry"
-	if ok {
-		s.ResetAt = reset
-		s.FireAt = reset.Add(limitJitter())
-		source = "reset"
-	}
-	if !s.FireAt.After(now) {
-		s.FireAt = now.Add(LimitRetryEvery)
-		source = "retry"
-		if has {
-			s.Retries = cur.Retries + 1
+	newReset := ok && reset.After(now) && (!has || !cur.ResetAt.Equal(reset))
+	if has && !newReset {
+		if cur.GaveUp && now.Sub(cur.FiredAt) < limitGiveUpHold {
+			return cur, nil
+		}
+		if cur.Pending() && !cur.Firing && cur.FireAt.After(now) {
+			return cur, nil
 		}
 	}
+	restop := has && !newReset && (cur.Firing ||
+		(cur.Pending() && !cur.FireAt.After(now)) ||
+		(!cur.GaveUp && !cur.FiredAt.IsZero() && now.Sub(cur.FiredAt) < limitRestopWindow))
+	s := LimitResume{Scheduled: now}
+	source := "reset"
+	switch {
+	case restop:
+		s.ResetAt = cur.ResetAt
+		s.FireAt = now.Add(LimitRetryEvery)
+		s.Retries = cur.Retries + 1
+		source = "retry"
+	case ok:
+		s.ResetAt = reset
+		s.FireAt = reset.Add(limitJitter())
+		if !s.FireAt.After(now) {
+			// A screen read after the reset: resume soon.
+			s.FireAt = now.Add(limitJitter())
+		}
+	default:
+		s.FireAt = now.Add(LimitRetryEvery)
+		source = "retry"
+	}
 	if err := SaveLimitResume(project, s); err != nil {
-		return s, err
+		return LimitResume{}, err
 	}
 	fields := map[string]string{"fire_at": s.FireAt.UTC().Format(time.RFC3339), "source": source}
-	if ok {
-		fields["reset"] = reset.UTC().Format(time.RFC3339)
+	if !s.ResetAt.IsZero() {
+		fields["reset"] = s.ResetAt.UTC().Format(time.RFC3339)
 	}
 	if s.Retries > 0 {
 		fields["retries"] = strconv.Itoa(s.Retries)
@@ -266,11 +336,33 @@ func ScheduleLimitResume(project, text string, now time.Time) (LimitResume, erro
 	return s, nil
 }
 
-// ReplaceLimitResume swaps project's schedule for next (nil clears it),
-// but only while the file still holds the schedule the caller loaded
-// (same Scheduled stamp). false means a StopFailure re-armed it
-// meanwhile, and that newer schedule is kept.
-func ReplaceLimitResume(project string, loaded LimitResume, next *LimitResume) (bool, error) {
+// ClaimLimitResume hands project's due resume to one reconcile pass:
+// under the lock it marks the resume firing and moves FireAt a retry
+// out, so a concurrent pass sees nothing due and a pass that dies
+// mid-fire is retried later. ok is false when nothing is due.
+func ClaimLimitResume(project string, now time.Time) (LimitResume, bool, error) {
+	unlock, err := lockLimitResume(project)
+	if err != nil {
+		return LimitResume{}, false, err
+	}
+	defer unlock()
+	s, has := LoadLimitResume(project)
+	if !has || !s.Pending() || s.FireAt.After(now) {
+		return LimitResume{}, false, nil
+	}
+	s.Firing = true
+	s.FireAt = now.Add(LimitRetryEvery)
+	if err := SaveLimitResume(project, s); err != nil {
+		return LimitResume{}, false, err
+	}
+	return s, true, nil
+}
+
+// ReplaceLimitResume swaps project's resume state for next, but only
+// while the file still holds the state the caller loaded (same
+// Scheduled stamp). false means a StopFailure re-armed it meanwhile,
+// and that newer state is kept.
+func ReplaceLimitResume(project string, loaded, next LimitResume) (bool, error) {
 	unlock, err := lockLimitResume(project)
 	if err != nil {
 		return false, err
@@ -279,10 +371,7 @@ func ReplaceLimitResume(project string, loaded LimitResume, next *LimitResume) (
 	if cur, has := LoadLimitResume(project); has && !cur.Scheduled.Equal(loaded.Scheduled) {
 		return false, nil
 	}
-	if next == nil {
-		return true, ClearLimitResume(project)
-	}
-	return true, SaveLimitResume(project, *next)
+	return true, SaveLimitResume(project, next)
 }
 
 // FormatResumeTime renders t for operator text in the host's zone.

@@ -3,6 +3,7 @@ package hooks
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -197,16 +198,108 @@ func TestReplaceLimitResume_OnlyReplacesWhatWasLoaded(t *testing.T) {
 	now := time.Date(2026, 11, 29, 0, 30, 0, 0, time.UTC)
 	loaded, _ := ScheduleLimitResume("proj", "no time", now)
 	newer, _ := ScheduleLimitResume("proj", "no time", loaded.FireAt.Add(time.Second))
-	if ok, err := ReplaceLimitResume("proj", loaded, nil); ok || err != nil {
+	spent := loaded
+	spent.FiredAt = now
+	if ok, err := ReplaceLimitResume("proj", loaded, spent); ok || err != nil {
 		t.Fatalf("replace of a stale load = %v %v", ok, err)
 	}
-	if cur, ok := LoadLimitResume("proj"); !ok || !cur.Scheduled.Equal(newer.Scheduled) {
+	if cur, ok := LoadLimitResume("proj"); !ok || !cur.Scheduled.Equal(newer.Scheduled) || !cur.Pending() {
 		t.Fatalf("newer schedule lost: %+v %v", cur, ok)
 	}
-	if ok, _ := ReplaceLimitResume("proj", newer, nil); !ok {
+	spent = newer
+	spent.FiredAt = now
+	if ok, _ := ReplaceLimitResume("proj", newer, spent); !ok {
 		t.Fatal("replace of the current load refused")
 	}
-	if _, ok := LoadLimitResume("proj"); ok {
-		t.Error("not cleared")
+	if cur, ok := LoadLimitResume("proj"); !ok || cur.Pending() {
+		t.Errorf("not marked spent: %+v %v", cur, ok)
+	}
+}
+
+// C1.1: the retry count survives a pass that woke every pane, so a pane
+// refused again each time ends in a give-up, and a give-up holds until
+// a new future reset arrives.
+func TestScheduleLimitResume_RetriesCarryAcrossSpentAndGiveUpHolds(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("SPORE_COORDINATOR_STATE_DIR", t.TempDir())
+	now := time.Date(2026, 11, 29, 0, 30, 0, 0, time.UTC)
+	s, _ := ScheduleLimitResume("proj", "no time", now)
+	s.FiredAt = s.FireAt
+	if err := SaveLimitResume("proj", s); err != nil {
+		t.Fatal(err)
+	}
+	again, _ := ScheduleLimitResume("proj", "no time", s.FiredAt.Add(5*time.Second))
+	if again.Retries != 1 || !again.Pending() {
+		t.Fatalf("re-stop right after a spent resume = %+v; want retry 1", again)
+	}
+
+	// Long after a spent resume, a report is a new incident.
+	again.FiredAt = again.FireAt
+	_ = SaveLimitResume("proj", again)
+	fresh, _ := ScheduleLimitResume("proj", "no time", again.FiredAt.Add(time.Hour))
+	if fresh.Retries != 0 {
+		t.Errorf("report an hour after a spent resume = %+v; want a fresh incident", fresh)
+	}
+
+	gave := fresh
+	gave.GaveUp, gave.FiredAt = true, fresh.FireAt
+	_ = SaveLimitResume("proj", gave)
+	held, _ := ScheduleLimitResume("proj", "no time", gave.FiredAt.Add(time.Hour))
+	if !held.GaveUp {
+		t.Errorf("report after a give-up re-armed it: %+v", held)
+	}
+	newer, _ := ScheduleLimitResume("proj", "resets 11pm (UTC)", gave.FiredAt.Add(time.Hour))
+	if newer.GaveUp || newer.Retries != 0 || newer.ResetAt.IsZero() {
+		t.Errorf("new future reset after a give-up = %+v; want a fresh incident", newer)
+	}
+}
+
+// C1.4: only one of two concurrent passes gets the due resume.
+func TestClaimLimitResume_OnlyOnce(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("SPORE_COORDINATOR_STATE_DIR", t.TempDir())
+	now := time.Date(2026, 11, 29, 0, 30, 0, 0, time.UTC)
+	s, _ := ScheduleLimitResume("proj", "no time", now)
+	if _, ok, _ := ClaimLimitResume("proj", now); ok {
+		t.Fatal("claimed before due")
+	}
+	c, ok, err := ClaimLimitResume("proj", s.FireAt)
+	if !ok || err != nil || !c.Firing || !c.FireAt.After(s.FireAt) {
+		t.Fatalf("first claim = %+v %v %v", c, ok, err)
+	}
+	if _, ok, _ := ClaimLimitResume("proj", s.FireAt); ok {
+		t.Error("second pass claimed the same resume")
+	}
+}
+
+// C1.2: a banner read off a screen resolves to its nearest occurrence.
+func TestParseScreenResetTime(t *testing.T) {
+	at := func(h, m int) time.Time { return time.Date(2026, 11, 29, h, m, 0, 0, time.UTC) }
+	for _, c := range []struct {
+		now  time.Time
+		want time.Time
+	}{
+		{at(4, 0), at(1, 0)},
+		{at(0, 30), at(1, 0)},
+		{at(22, 0), at(1, 0).AddDate(0, 0, 1)},
+	} {
+		got, ok := ParseScreenResetTime("resets 1am (UTC)", c.now)
+		if !ok || !got.Equal(c.want) {
+			t.Errorf("at %v: %v %v, want %v", c.now, got, ok, c.want)
+		}
+	}
+}
+
+// C1.6: a resume that was not saved is not promised in the alert.
+func TestStopFailure_UnsavedResumeIsNotPromised(t *testing.T) {
+	env := setupAlerts(t, "proj")
+	blocker := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SPORE_COORDINATOR_STATE_DIR", filepath.Join(blocker, "sub"))
+	_ = StopFailure(StopFailureInput{Error: "rate_limit", LastAssistantMessage: limitBanner})
+	if len(*env.shown) != 1 || strings.Contains((*env.shown)[0], "spore resumes") || !strings.Contains((*env.shown)[0], "No resume scheduled") {
+		t.Errorf("operator display: %v", *env.shown)
 	}
 }
