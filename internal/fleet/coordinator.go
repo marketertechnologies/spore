@@ -110,7 +110,7 @@ func EnsureCoordinator(projectRoot string) (string, bool, error) {
 	if err != nil {
 		return "", false, err
 	}
-	cmd, err := coordinatorShellCommand(agent, rolePath, coordinatorSettings(tomlCfg))
+	cmd, err := coordinatorLaunchCommand(projectRoot, agent, rolePath, coordinatorSettings(tomlCfg))
 	if err != nil {
 		return "", false, err
 	}
@@ -288,13 +288,24 @@ func CoordinatorRespawnShell(projectRoot string) string {
 	}
 	cfg := LoadCoordinatorConfigWarn(projectRoot)
 	agent := coordinatorAgent(cfg)
-	cmd, err := coordinatorShellCommand(agent, rolePath, coordinatorSettings(cfg))
+	cmd, err := coordinatorLaunchCommand(projectRoot, agent, rolePath, coordinatorSettings(cfg))
 	if err != nil {
 		// The spawn refused these settings too; respawn without them
 		// rather than print a command that cannot run.
-		cmd, _ = coordinatorShellCommand(agent, rolePath, task.AgentSettings{})
+		cmd, _ = coordinatorLaunchCommand(projectRoot, agent, rolePath, task.AgentSettings{})
 	}
 	return cmd
+}
+
+// coordinatorLaunchCommand is coordinatorShellCommand behind the
+// sandbox refresh: the coordinator is respawned inside its long-lived
+// session, whose SPORE_SANDBOX_SETTINGS dates from session creation.
+func coordinatorLaunchCommand(projectRoot, agent, rolePath string, st task.AgentSettings) (string, error) {
+	cmd, err := coordinatorShellCommand(agent, rolePath, st)
+	if err != nil {
+		return "", err
+	}
+	return sandbox.RefreshShell(projectRoot) + cmd, nil
 }
 
 // coordinatorShellCommand builds the shell snippet tmux runs for the

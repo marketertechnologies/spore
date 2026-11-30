@@ -17,7 +17,9 @@ import (
 
 // EnvVar carries the pane settings JSON into each spore tmux session.
 // Every claude launcher appends `--settings "$SPORE_SANDBOX_SETTINGS"`
-// when it is set, so a respawned pane keeps the session's value.
+// when it is set. Coordinator launches re-render it first (RefreshShell
+// and spore-coordinator-launch), since the coordinator is respawned
+// inside its long-lived session.
 const EnvVar = "SPORE_SANDBOX_SETTINGS"
 
 // DefaultDomains is what sandboxed commands on every spore host may
@@ -199,23 +201,48 @@ func PaneSettings(c Config) (string, error) {
 	return string(b), nil
 }
 
-// PaneEnv returns the `-e NAME=VALUE` tmux arguments that carry the
-// project's pane settings, or nil when the sandbox is off. A broken
-// [sandbox] section fails closed: the sandbox stays on with no extras,
-// and the error is returned for the caller to report.
-func PaneEnv(projectRoot string) ([]string, error) {
+// PaneJSON renders the pane settings of projectRoot, "" when the
+// project opted out. A broken [sandbox] section fails closed: the JSON
+// keeps the sandbox on with no extras, and the load error is returned
+// for the caller to report. An error with "" JSON means rendering
+// itself failed.
+func PaneJSON(projectRoot string) (string, error) {
 	c, loadErr := Load(projectRoot)
 	if loadErr != nil {
 		c = Config{Enabled: true}
 	}
 	js, err := PaneSettings(c)
 	if err != nil {
+		return "", err
+	}
+	return js, loadErr
+}
+
+// PaneEnv returns the `-e NAME=VALUE` tmux arguments that carry the
+// project's pane settings, or nil when the sandbox is off. Errors are
+// PaneJSON's.
+func PaneEnv(projectRoot string) ([]string, error) {
+	js, err := PaneJSON(projectRoot)
+	if js == "" {
 		return nil, err
 	}
-	if js == "" {
-		return nil, loadErr
-	}
-	return []string{"-e", EnvVar + "=" + js}, loadErr
+	return []string{"-e", EnvVar + "=" + js}, err
+}
+
+// RefreshShell is a POSIX shell prelude that re-renders EnvVar from
+// projectRoot's spore.toml at exec time, so a pane respawned inside an
+// existing tmux session does not reuse the value the session was
+// created with. It leaves the inherited value alone when spore is not
+// on PATH or cannot render (an older spore without the subcommand),
+// and clears it when the project opted out.
+func RefreshShell(projectRoot string) string {
+	return `if command -v spore >/dev/null 2>&1 && _spore_sb=$(spore sandbox pane-settings --project ` +
+		shellQuote(projectRoot) + `); then if [ -n "$_spore_sb" ]; then export ` + EnvVar +
+		`="$_spore_sb"; else unset ` + EnvVar + `; fi; fi; `
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // PlaceholderPaths are the names Claude Code 2.1.329 mounts over

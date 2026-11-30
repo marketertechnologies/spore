@@ -274,7 +274,7 @@ func swapEnvCommands(target string, cfg CoordinatorConfig) [][]string {
 
 func respawnCommand(pane, root, agent, rolePath string, cfg CoordinatorConfig) ([]string, error) {
 	st := task.AgentSettings{Model: cfg.Model, Effort: task.NormalizeAgentEffort(cfg.Effort)}
-	cmd, err := coordinatorShellCommand(agent, rolePath, st)
+	cmd, err := coordinatorLaunchCommand(root, agent, rolePath, st)
 	if err != nil {
 		return nil, err
 	}

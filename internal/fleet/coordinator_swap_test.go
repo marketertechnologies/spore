@@ -3,6 +3,7 @@ package fleet
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -164,7 +165,7 @@ func TestSwapCoordinatorToCodexClearsModel(t *testing.T) {
 		{"set-environment", "-t", exact, "-r", "SPORE_COORDINATOR_MODEL"},
 		{"set-environment", "-t", exact, "-r", "SPORE_COORDINATOR_EFFORT"},
 		{"respawn-pane", "-k", "-t", "%7", "-c", f.root,
-			mustShellCommand(t, "/usr/local/bin/spore-coordinator-launch", "/r/role.md")},
+			mustLaunchCommand(t, f.root, "/usr/local/bin/spore-coordinator-launch", "/r/role.md")},
 	}
 	if got := f.tmux.mutations(); !reflect.DeepEqual(got, want) {
 		t.Errorf("tmux sequence:\n%q\nwant:\n%q", got, want)
@@ -385,7 +386,7 @@ func TestSwapAgentPrecedence(t *testing.T) {
 				t.Fatal(err)
 			}
 			muts := f.tmux.mutations()
-			if got := muts[len(muts)-1][len(muts[len(muts)-1])-1]; got != mustShellCommand(t, c.want, "/r/role.md") {
+			if got := muts[len(muts)-1][len(muts[len(muts)-1])-1]; got != mustLaunchCommand(t, f.root, c.want, "/r/role.md") {
 				t.Errorf("respawn command = %q, want agent %q", got, c.want)
 			}
 		})
@@ -482,5 +483,53 @@ func TestSwapHostLauncherEnvOverride(t *testing.T) {
 	t.Setenv(HostLauncherEnv, custom)
 	if got, err := swapAgent(nil, nil, "codex"); err != nil || got != custom {
 		t.Errorf("override: got %q %v, want %s", got, err, custom)
+	}
+}
+
+// The swap respawns inside the existing session; its command must
+// take the sandbox settings `spore sandbox pane-settings` renders over
+// the session's stale value, and keep the stale value only when spore
+// cannot render.
+func TestSwapRespawnRefreshesSandbox(t *testing.T) {
+	const stale = `{"stale":true}`
+	cases := []struct {
+		name, spore string
+		want        string
+	}{
+		{"rendered", "#!/bin/sh\necho '{\"fresh\":true}'\n", "--settings\n{\"fresh\":true}\n"},
+		{"opted out", "#!/bin/sh\nexit 0\n", ""},
+		{"spore cannot render", "#!/bin/sh\nexit 2\n", "--settings\n" + stale + "\n"},
+		{"no spore", "", "--settings\n" + stale + "\n"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			bin := t.TempDir()
+			out := filepath.Join(t.TempDir(), "args")
+			stub := "#!/bin/sh\nshift\nfor a; do printf '%s\\n' \"$a\"; done > " + out + "\n"
+			if err := os.WriteFile(filepath.Join(bin, "claude"), []byte(stub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if c.spore != "" {
+				if err := os.WriteFile(filepath.Join(bin, "spore"), []byte(c.spore), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			argv, err := respawnCommand("%1", t.TempDir(), filepath.Join(bin, "claude"), "/no/role.md", CoordinatorConfig{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("/bin/sh", "-c", argv[len(argv)-1])
+			cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "SPORE_SANDBOX_SETTINGS=" + stale}
+			if b, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("respawn command: %v: %s", err, b)
+			}
+			got, err := os.ReadFile(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != c.want {
+				t.Errorf("claude args after --dangerously-skip-permissions = %q, want %q", got, c.want)
+			}
+		})
 	}
 }
