@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/versality/spore/internal/sandbox"
 )
@@ -24,9 +25,10 @@ Subcommands:
   pane-settings
             What a pane launches with: like settings, but a broken
             [sandbox] section fails closed (warning on stderr, prints
-            the sandbox on with no extras, exits 0). Coordinator
-            launches run it at exec time so a respawn picks up
-            spore.toml changes.
+            the sandbox on with no extras, exits 0), it exits 1 when
+            DIR has no spore.toml, and it prepares DIR's checkout
+            like prepare. Coordinator launches run it at exec time
+            so a respawn picks up spore.toml changes.
   prepare   Add the sandbox placeholder names to the checkout's
             info/exclude and create an empty .gitmodules when missing
             (default DIR: the current directory). Spawns do this already.
@@ -69,6 +71,10 @@ func runSandbox(args []string) int {
 		if err := fs.Parse(args[1:]); err != nil {
 			return 2
 		}
+		if _, err := os.Stat(filepath.Join(*project, "spore.toml")); err != nil {
+			fmt.Fprintf(os.Stderr, "spore sandbox: %v\n", err)
+			return 1
+		}
 		js, err := sandbox.PaneJSON(*project)
 		if err != nil && js == "" {
 			fmt.Fprintf(os.Stderr, "spore sandbox: %v\n", err)
@@ -78,6 +84,9 @@ func runSandbox(args []string) int {
 			fmt.Fprintf(os.Stderr, "spore sandbox: %s: %v (sandbox stays on without project extras)\n", *project, err)
 		}
 		if js != "" {
+			if err := sandbox.PrepareCheckout(*project); err != nil {
+				fmt.Fprintf(os.Stderr, "spore sandbox: %v\n", err)
+			}
 			fmt.Println(js)
 		}
 		return 0

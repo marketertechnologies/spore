@@ -10,7 +10,10 @@ import (
 	"github.com/versality/spore/internal/fleet"
 )
 
-const staleSandbox = `{"sandbox":{"enabled":true,"failIfUnavailable":true}}`
+const (
+	staleSandbox = `{"sandbox":{"enabled":true,"failIfUnavailable":true}}`
+	staleRespawn = `{"sandbox":{"enabled":true,"failIfUnavailable":true,"network":{"allowedDomains":["old.example.com"]}}}`
+)
 
 // launchBin returns a PATH dir holding `spore` (this test binary, see
 // TestMain) and a `claude` stub that writes one argument per line to
@@ -70,23 +73,28 @@ func TestCoordinatorRespawnRendersCurrentSandbox(t *testing.T) {
 			`{"sandbox":{"enabled":true,"failIfUnavailable":true,"network":{"allowedDomains":["pkg.example.com"]}}}`, true},
 		{"opted out", "[sandbox]\nenabled = false\n", "", false},
 		{"broken section fails closed", "[sandbox]\nallow_domain = [\"x\"]\n", staleSandbox, true},
+		{"no spore.toml keeps the session value", "", staleRespawn, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			root := t.TempDir()
-			writeSporeToml(t, root, c.toml)
+			if c.toml != "" {
+				writeSporeToml(t, root, c.toml)
+			}
 			bin, argsFile := launchBin(t)
 			t.Setenv(fleet.CoordinatorAgentEnv, filepath.Join(bin, "claude"))
 			t.Setenv("SPORE_COORDINATOR_ROLE", filepath.Join(root, "no-role.md"))
 			t.Setenv("SPORE_COORDINATOR_MODEL", "")
 			t.Setenv("SPORE_COORDINATOR_EFFORT", "")
-			stale := `{"sandbox":{"enabled":true,"failIfUnavailable":true,"network":{"allowedDomains":["old.example.com"]}}}`
-
 			cmd := exec.Command("sh", "-c", fleet.CoordinatorRespawnShell(root))
 			cmd.Dir = root
-			cmd.Env = []string{"PATH=" + bin + ":" + os.Getenv("PATH"), "HOME=" + t.TempDir(), "SPORE_SANDBOX_SETTINGS=" + stale}
-			if out, err := cmd.CombinedOutput(); err != nil {
+			cmd.Env = []string{"PATH=" + bin + ":" + os.Getenv("PATH"), "HOME=" + t.TempDir(), "SPORE_SANDBOX_SETTINGS=" + staleRespawn}
+			out, err := cmd.CombinedOutput()
+			if err != nil {
 				t.Fatalf("respawn command: %v: %s", err, out)
+			}
+			if len(out) != 0 {
+				t.Errorf("respawn command printed %q; the refresh must be silent", out)
 			}
 			got, ok := settingsArg(t, argsFile)
 			if ok != c.wantFlag || got != c.want {
@@ -168,5 +176,34 @@ func TestCoordinatorLaunchShimRendersCurrentSandbox(t *testing.T) {
 				t.Errorf("--settings = %q (passed %v), want %q (passed %v)", got, ok, c.want, c.wantFlag)
 			}
 		})
+	}
+}
+
+// A project that opts back in after its coordinator session was
+// created never had its checkout prepared at session creation.
+func TestSandboxPaneSettingsPreparesCheckout(t *testing.T) {
+	root := t.TempDir()
+	if out, err := exec.Command("git", "init", "-q", root).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v: %s", err, out)
+	}
+	writeSporeToml(t, root, "")
+	bin, _ := launchBin(t)
+	if out, err := exec.Command(filepath.Join(bin, "spore"), "sandbox", "pane-settings", "--project", root).CombinedOutput(); err != nil {
+		t.Fatalf("pane-settings: %v: %s", err, out)
+	}
+	exclude, err := os.ReadFile(filepath.Join(root, ".git", "info", "exclude"))
+	if err != nil || !strings.Contains(string(exclude), "/.gitmodules") {
+		t.Errorf("info/exclude = %q, err %v; want the placeholder block", exclude, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".gitmodules")); err != nil {
+		t.Errorf(".gitmodules: %v", err)
+	}
+}
+
+func TestSandboxPaneSettingsNeedsSporeToml(t *testing.T) {
+	bin, _ := launchBin(t)
+	out, err := exec.Command(filepath.Join(bin, "spore"), "sandbox", "pane-settings", "--project", t.TempDir()).Output()
+	if err == nil || len(out) != 0 {
+		t.Errorf("pane-settings without spore.toml: out %q, err %v; want no output and a failure", out, err)
 	}
 }

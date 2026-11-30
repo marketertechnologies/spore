@@ -62,9 +62,10 @@ case "$provider" in
   claude)
     # Re-render the sandbox settings from the current spore.toml: a
     # respawn-pane keeps the session env from session creation. Keep the
-    # inherited value when spore cannot render (missing or too old).
+    # inherited value when spore cannot render (missing, too old, no
+    # spore.toml).
     if command -v spore >/dev/null 2>&1 &&
-      sb=$(spore sandbox pane-settings --project "${SPORE_PROJECT_ROOT:-$PWD}"); then
+      sb=$(spore sandbox pane-settings --project "${SPORE_PROJECT_ROOT:-$PWD}" 2>/dev/null); then
       SPORE_SANDBOX_SETTINGS="$sb"
     fi
     args=(--dangerously-skip-permissions)

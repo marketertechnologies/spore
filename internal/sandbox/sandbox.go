@@ -233,11 +233,12 @@ func PaneEnv(projectRoot string) ([]string, error) {
 // projectRoot's spore.toml at exec time, so a pane respawned inside an
 // existing tmux session does not reuse the value the session was
 // created with. It leaves the inherited value alone when spore is not
-// on PATH or cannot render (an older spore without the subcommand),
-// and clears it when the project opted out.
+// on PATH or cannot render (an older spore without the subcommand, no
+// spore.toml), and clears it when the project opted out. stderr is
+// dropped: the agent takes the pane over right away.
 func RefreshShell(projectRoot string) string {
 	return `if command -v spore >/dev/null 2>&1 && _spore_sb=$(spore sandbox pane-settings --project ` +
-		shellQuote(projectRoot) + `); then if [ -n "$_spore_sb" ]; then export ` + EnvVar +
+		shellQuote(projectRoot) + ` 2>/dev/null); then if [ -n "$_spore_sb" ]; then export ` + EnvVar +
 		`="$_spore_sb"; else unset ` + EnvVar + `; fi; fi; `
 }
 
