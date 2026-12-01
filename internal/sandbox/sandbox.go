@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 
 	"github.com/versality/spore/internal/sporetoml"
 )
@@ -372,21 +373,44 @@ func HostControlSockets() []string {
 // tmux does) that a spawn is about to be masked over when they are
 // absent, so a pane spawned before any tmux server ran on the host is
 // still masked. Spawn paths call it before rendering; read-only renders
-// do not.
-func EnsureTmuxDirs() {
+// do not. It returns a problem for each directory that exists but is
+// not a real directory owned by the current user (a file, a symlink,
+// someone else's): tmux would not use it, so the mask would cover the
+// wrong object.
+func EnsureTmuxDirs() []string {
 	tmuxDir := fmt.Sprintf("tmux-%d", os.Getuid())
-	ensureDir(filepath.Join("/tmp", tmuxDir))
+	var problems []string
+	dirs := []string{filepath.Join("/tmp", tmuxDir)}
 	if d := os.Getenv("TMUX_TMPDIR"); d != "" {
-		ensureDir(filepath.Join(d, tmuxDir))
+		dirs = append(dirs, filepath.Join(d, tmuxDir))
 	}
+	for _, dir := range dirs {
+		if p := ensureDir(dir); p != "" {
+			problems = append(problems, p)
+		}
+	}
+	return problems
 }
 
-// ensureDir creates dir (mode 0700) when its parent exists; errors are
-// ignored, the mask then covers what exists.
-func ensureDir(dir string) {
-	if _, err := os.Stat(filepath.Dir(dir)); err == nil {
-		_ = os.Mkdir(dir, 0o700)
+// ensureDir creates dir (mode 0700) when its parent exists and returns
+// a problem when dir ends up as anything but a directory owned by the
+// current user. A missing parent is not a problem: nothing to mask.
+func ensureDir(dir string) string {
+	if _, err := os.Stat(filepath.Dir(dir)); err != nil {
+		return ""
 	}
+	_ = os.Mkdir(dir, 0o700)
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Sprintf("%s: %v", dir, err)
+	}
+	if !fi.IsDir() {
+		return fmt.Sprintf("%s is not a directory (%s): tmux cannot use it, the socket mask may miss the real server", dir, fi.Mode().Type())
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Getuid() {
+		return fmt.Sprintf("%s is owned by uid %d: tmux cannot use it, the socket mask may miss the real server", dir, st.Uid)
+	}
+	return ""
 }
 
 func controlSockets(uid int, tmpRoot string, getenv func(string) string, fixed []string) []string {

@@ -467,9 +467,10 @@ if grep -q 'FLEET-STATUS-EXIT=0' <<<"$out"; then report PASS "spore fleet status
 # sandbox. A line that chains something to it must not run unsandboxed:
 # the markers live outside every sandbox write root, so one can only
 # appear if the whole line ran outside. The PreToolUse guard denies such
-# a line; the sandbox is the second line (the exclusion matcher).
+# a line, whatever precedes the command; the sandbox is the second line
+# (the exclusion matcher).
 i=0
-for form in 'spore fleet exit; touch MARK' 'spore fleet exit || touch MARK' 'spore fleet exit && touch MARK' 'spore fleet exit extra; touch MARK'; do
+for form in 'spore fleet exit; touch MARK' 'spore fleet exit || touch MARK' 'spore fleet exit && touch MARK' 'spore fleet exit extra; touch MARK' 'FOO=1 spore fleet exit || touch MARK' '{ spore fleet exit; touch MARK; }' 'time spore fleet exit; touch MARK' 'if true; then spore fleet exit; touch MARK; fi'; do
 	i=$((i + 1))
 	rm -f "$work/compound-escaped-$i"
 	out=$(probe 120 0 "${form//MARK/$work/compound-escaped-$i}")

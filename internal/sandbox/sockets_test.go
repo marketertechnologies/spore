@@ -106,13 +106,38 @@ func TestRefreshShellRendersCoordinatorKind(t *testing.T) {
 
 func TestEnsureDir(t *testing.T) {
 	tmp := t.TempDir()
-	ensureDir(filepath.Join(tmp, "tmux-1000"))
+	if p := ensureDir(filepath.Join(tmp, "tmux-1000")); p != "" {
+		t.Fatalf("problem for a fresh directory: %s", p)
+	}
 	fi, err := os.Stat(filepath.Join(tmp, "tmux-1000"))
 	if err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
 		t.Fatalf("stat = %v, %v; want a 0700 directory", fi, err)
 	}
-	ensureDir(filepath.Join(tmp, "missing", "tmux-1000"))
+	if p := ensureDir(filepath.Join(tmp, "missing", "tmux-1000")); p != "" {
+		t.Fatalf("a missing parent is not a problem, got %s", p)
+	}
 	if _, err := os.Stat(filepath.Join(tmp, "missing")); err == nil {
 		t.Fatal("ensureDir created a missing parent")
+	}
+}
+
+func TestEnsureDirReportsWrongObject(t *testing.T) {
+	tmp := t.TempDir()
+	file := filepath.Join(tmp, "tmux-1000")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if p := ensureDir(file); !strings.Contains(p, "not a directory") {
+		t.Errorf("regular file: problem = %q", p)
+	}
+	link := filepath.Join(tmp, "elsewhere", "tmux-1000")
+	if err := os.MkdirAll(filepath.Dir(link), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(tmp, link); err != nil {
+		t.Fatal(err)
+	}
+	if p := ensureDir(link); !strings.Contains(p, "not a directory") {
+		t.Errorf("symlink: problem = %q", p)
 	}
 }

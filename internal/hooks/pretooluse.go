@@ -93,20 +93,21 @@ func deny(reason string) Response {
 	}
 }
 
-// sporeFleetExit matches `spore fleet exit` at a command position: the
-// start of the command or after a separator, pipe, subshell or
-// backtick. Prose that merely mentions the command (a commit message,
-// an echo argument) does not match.
-var sporeFleetExit = regexp.MustCompile("(^|[;&|(`\n]|\\$\\()[[:space:]]*spore[[:space:]]+fleet[[:space:]]+exit\\b")
+// sporeFleetExit matches the words `spore fleet exit` anywhere in a
+// command, whatever precedes them: an env assignment, a wrapper (time,
+// env, nohup), a brace, `then`, a separator or a subshell.
+var sporeFleetExit = regexp.MustCompile(`\bspore[[:space:]]+fleet[[:space:]]+exit\b`)
 
 // fleetExitOutsideSandbox vets `spore fleet exit`, which the sandbox
 // floor excludes as the exact command: it only runs unsandboxed when
-// it is the whole Bash call, so a chain or an argument behind it (which
-// the exclusion matcher might otherwise carry along) is denied before
-// it runs. Returns the deny reason, or "".
+// it is the whole Bash call, so every other call that spells it (a
+// chain, an argument, an env prefix, a wrapper, a compound statement)
+// is denied before it runs, whatever the exclusion matcher would make
+// of it. That includes prose that quotes the words (a commit message);
+// spell those differently. Returns the deny reason, or "".
 func fleetExitOutsideSandbox(cmd string) string {
-	if cmd != "spore fleet exit" && sporeFleetExit.MatchString(cmd) {
-		return "spore fleet exit runs outside the Claude Code sandbox: run it alone, with no arguments and nothing chained to it"
+	if strings.TrimSpace(cmd) != "spore fleet exit" && sporeFleetExit.MatchString(cmd) {
+		return "spore fleet exit runs outside the Claude Code sandbox: run it alone, with no arguments, prefix or other command in the call (and do not quote those three words elsewhere)"
 	}
 	return ""
 }
