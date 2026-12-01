@@ -19,6 +19,12 @@ import (
 const testTmuxSocket = "default"
 
 func TestMain(m *testing.M) {
+	// Run as the spore CLI when exec'd through a symlink named spore,
+	// so shell launch commands under test reach this build.
+	if filepath.Base(os.Args[0]) == "spore" {
+		main()
+		os.Exit(0)
+	}
 	tmpdir, err := os.MkdirTemp("", "spore-tmux-test-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "TestMain: mkdtemp:", err)

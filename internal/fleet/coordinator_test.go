@@ -350,6 +350,15 @@ func TestEnsureCoordinatorUsesDriverOverride(t *testing.T) {
 	}
 }
 
+func mustLaunchCommand(t *testing.T, root, agent, rolePath string) string {
+	t.Helper()
+	cmd, err := coordinatorLaunchCommand(root, agent, rolePath, task.AgentSettings{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cmd
+}
+
 func mustShellCommand(t *testing.T, agent, rolePath string) string {
 	t.Helper()
 	cmd, err := coordinatorShellCommand(agent, rolePath, task.AgentSettings{})
