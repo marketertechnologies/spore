@@ -77,6 +77,9 @@ func PreToolUse(req Request, forbidden []ForbiddenPattern) Response {
 	if reason := ghOutsideSandbox(cmd); reason != "" {
 		return deny(reason)
 	}
+	if reason := fleetExitOutsideSandbox(cmd); reason != "" {
+		return deny(reason)
+	}
 	return Response{}
 }
 
@@ -88,6 +91,25 @@ func deny(reason string) Response {
 			PermissionDecisionReason: reason,
 		},
 	}
+}
+
+// sporeFleetExit matches the words `spore fleet exit` anywhere in a
+// command, whatever precedes them: an env assignment, a wrapper (time,
+// env, nohup), a brace, `then`, a separator or a subshell.
+var sporeFleetExit = regexp.MustCompile(`\bspore[[:space:]]+fleet[[:space:]]+exit\b`)
+
+// fleetExitOutsideSandbox vets `spore fleet exit`, which the sandbox
+// floor excludes as the exact command: it only runs unsandboxed when
+// it is the whole Bash call, so every other call that spells it (a
+// chain, an argument, an env prefix, a wrapper, a compound statement)
+// is denied before it runs, whatever the exclusion matcher would make
+// of it. That includes prose that quotes the words (a commit message);
+// spell those differently. Returns the deny reason, or "".
+func fleetExitOutsideSandbox(cmd string) string {
+	if strings.TrimSpace(cmd) != "spore fleet exit" && sporeFleetExit.MatchString(cmd) {
+		return "spore fleet exit runs outside the Claude Code sandbox: run it alone, with no arguments, prefix or other command in the call (and do not quote those three words elsewhere)"
+	}
+	return ""
 }
 
 var sporeGH = regexp.MustCompile(`\bspore[[:space:]]+gh\b([^;|&\n]*)`)

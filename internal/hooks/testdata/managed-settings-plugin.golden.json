@@ -163,7 +163,8 @@
   "sandbox": {
     "allowUnsandboxedCommands": false,
     "excludedCommands": [
-      "spore gh *"
+      "spore gh *",
+      "spore fleet exit"
     ],
     "filesystem": {
       "allowWrite": [

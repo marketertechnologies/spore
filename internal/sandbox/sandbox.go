@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 
 	"github.com/versality/spore/internal/sporetoml"
 )
@@ -79,8 +80,11 @@ var DefaultDenyWrite = []string{
 
 // DefaultExcluded runs outside the sandbox: `spore gh` mints the App
 // token from the key under ~/.config/spore. The PreToolUse guard limits
-// `spore gh exec` to git and gh.
-var DefaultExcluded = []string{"spore gh *"}
+// `spore gh exec` to git and gh. `spore fleet exit` kills the calling
+// pane's own tmux session, which a masked pane (WorkerPane) cannot do
+// itself; the pattern has no wildcard and the command takes no
+// arguments.
+var DefaultExcluded = []string{"spore gh *", "spore fleet exit"}
 
 // Managed is the sandbox block of the managed drop-in. It leaves
 // `enabled` unset, so the sandbox is off for sessions spore did not
@@ -264,13 +268,13 @@ type paneSandbox struct {
 // Flag settings sit above user and project settings, and
 // strictAllowlist ignores project-tier domains, so the extras ride
 // here.
-func PaneSettings(c Config, denyWrite []string) (string, error) {
+func PaneSettings(c Config, denyRead, denyWrite []string) (string, error) {
 	if !c.Enabled {
 		return "", nil
 	}
 	s := paneSandbox{Enabled: true, FailIfUnavailable: true, ExcludedCommands: c.ExcludedCommands}
-	if len(c.AllowWrite) > 0 || len(denyWrite) > 0 {
-		s.Filesystem = &Filesystem{AllowWrite: c.AllowWrite, DenyWrite: denyWrite}
+	if len(c.AllowWrite) > 0 || len(denyRead) > 0 || len(denyWrite) > 0 {
+		s.Filesystem = &Filesystem{AllowWrite: c.AllowWrite, DenyRead: denyRead, DenyWrite: denyWrite}
 	}
 	if len(c.AllowDomains) > 0 {
 		s.Network = &Network{AllowedDomains: c.AllowDomains}
@@ -320,13 +324,153 @@ func GithubTomlPaths() []string {
 	return out
 }
 
+// PaneKind says which pane the settings are for.
+type PaneKind int
+
+const (
+	// WorkerPane is a worker or role pane (engineer, reviewer): it never
+	// needs the tmux server, so the host control sockets are masked.
+	WorkerPane PaneKind = iota
+	// CoordinatorPane keeps the tmux socket: the coordinator spawns and
+	// nudges workers through tmux from its own Bash calls. This is a
+	// residual gap (docs/sandbox.md).
+	CoordinatorPane
+)
+
+// hostSocketPaths are fixed host control sockets (container engines,
+// the system and user buses, the systemd managers, key agents) that a
+// masked pane must not reach. Entries under "$RUN/" resolve against
+// $XDG_RUNTIME_DIR or /run/user/<uid>. The list is best effort: Linux
+// cannot filter unix sockets by path, so any socket not named here (the
+// nix daemon's, a database's, one in a custom location) stays open.
+var hostSocketPaths = []string{
+	"/run/docker.sock", "/var/run/docker.sock", "/run/podman", "/run/containerd",
+	"/run/crio", "/run/dbus/system_bus_socket", "/run/systemd/private",
+	"$RUN/docker.sock", "$RUN/podman", "$RUN/containerd", "$RUN/bus",
+	"$RUN/systemd/private", "$RUN/gnupg", "$RUN/ssh-agent.socket", "$RUN/keyring",
+}
+
+// HostControlSockets lists the existing paths a worker pane must not
+// reach: the tmux socket directories and the other host control
+// sockets, where a connect runs a command outside the sandbox
+// (`tmux new-window`, `docker run`, `systemd-run`) or uses a credential
+// (`$SSH_AUTH_SOCK`, gpg-agent). Linux cannot filter unix sockets by
+// path, so the paths ride as denyRead entries, which the runtime masks
+// with a tmpfs (a directory) or /dev/null (a file). Only existing paths
+// are listed; it creates nothing (EnsureTmuxDirs does, in the spawn
+// path). tmux keeps its socket in a `tmux-<uid>` directory under
+// $TMUX_TMPDIR or /tmp, and `-S` puts one anywhere ($TMUX names it). A
+// `tmux-*` directory is masked whole; any other socket is masked as a
+// file, so a socket in /tmp itself never takes /tmp with it. The paths
+// come from the rendering process's environment, which for a spawn is
+// the environment of the tmux client that creates the pane's session, so
+// it addresses the same server.
+func HostControlSockets() []string {
+	return controlSockets(os.Getuid(), "/tmp", os.Getenv, hostSocketPaths)
+}
+
+// EnsureTmuxDirs creates the tmux socket directories (mode 0700, as
+// tmux does) that a spawn is about to be masked over when they are
+// absent, so a pane spawned before any tmux server ran on the host is
+// still masked. Spawn paths call it before rendering; read-only renders
+// do not. It returns a problem for each directory that exists but is
+// not a real directory owned by the current user (a file, a symlink,
+// someone else's): tmux would not use it, so the mask would cover the
+// wrong object.
+func EnsureTmuxDirs() []string {
+	tmuxDir := fmt.Sprintf("tmux-%d", os.Getuid())
+	var problems []string
+	dirs := []string{filepath.Join("/tmp", tmuxDir)}
+	if d := os.Getenv("TMUX_TMPDIR"); d != "" {
+		dirs = append(dirs, filepath.Join(d, tmuxDir))
+	}
+	for _, dir := range dirs {
+		if p := ensureDir(dir); p != "" {
+			problems = append(problems, p)
+		}
+	}
+	return problems
+}
+
+// ensureDir creates dir (mode 0700) when its parent exists and returns
+// a problem when dir ends up as anything but a directory owned by the
+// current user. A missing parent is not a problem: nothing to mask.
+func ensureDir(dir string) string {
+	if _, err := os.Stat(filepath.Dir(dir)); err != nil {
+		return ""
+	}
+	_ = os.Mkdir(dir, 0o700)
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Sprintf("%s: %v", dir, err)
+	}
+	if !fi.IsDir() {
+		return fmt.Sprintf("%s is not a directory (%s): tmux cannot use it, the socket mask may miss the real server", dir, fi.Mode().Type())
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Getuid() {
+		return fmt.Sprintf("%s is owned by uid %d: tmux cannot use it, the socket mask may miss the real server", dir, st.Uid)
+	}
+	return ""
+}
+
+func controlSockets(uid int, tmpRoot string, getenv func(string) string, fixed []string) []string {
+	tmuxDir := fmt.Sprintf("tmux-%d", uid)
+	run := getenv("XDG_RUNTIME_DIR")
+	if run == "" {
+		run = fmt.Sprintf("/run/user/%d", uid)
+	}
+	cand := []string{filepath.Join(tmpRoot, tmuxDir)}
+	if d := getenv("TMUX_TMPDIR"); d != "" {
+		cand = append(cand, filepath.Join(d, tmuxDir))
+	}
+	if t := getenv("TMUX"); t != "" {
+		sock, _, _ := strings.Cut(t, ",")
+		if filepath.IsAbs(sock) {
+			if strings.HasPrefix(filepath.Base(filepath.Dir(sock)), "tmux-") {
+				cand = append(cand, filepath.Dir(sock))
+			} else {
+				cand = append(cand, sock)
+			}
+		}
+	}
+	if a := getenv("SSH_AUTH_SOCK"); filepath.IsAbs(a) {
+		cand = append(cand, a)
+	}
+	for _, p := range fixed {
+		if rest, ok := strings.CutPrefix(p, "$RUN/"); ok {
+			p = filepath.Join(run, rest)
+		}
+		cand = append(cand, p)
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, p := range cand {
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
+		if _, err := os.Lstat(p); err == nil {
+			out = append(out, p)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// paneSockets is the masked set for a worker pane; a seam for tests.
+var paneSockets = HostControlSockets
+
 // PaneJSON renders the pane settings of projectRoot from the host
 // policy, "" when the policy turns the sandbox off. Resolve's error is
 // returned alongside the JSON for the caller to report; an error with
 // "" JSON and the sandbox on means rendering itself failed.
-func PaneJSON(projectRoot string) (string, error) {
+func PaneJSON(projectRoot string, kind PaneKind) (string, error) {
 	e, resolveErr := Resolve(projectRoot)
-	js, err := PaneSettings(e.Config(), GithubTomlPaths())
+	var denyRead []string
+	if kind == WorkerPane {
+		denyRead = paneSockets()
+	}
+	js, err := PaneSettings(e.Config(), denyRead, GithubTomlPaths())
 	if err != nil {
 		return "", err
 	}
@@ -336,8 +480,8 @@ func PaneJSON(projectRoot string) (string, error) {
 // PaneEnv returns the `-e NAME=VALUE` tmux arguments that carry the
 // project's pane settings, or nil when the sandbox is off. Errors are
 // PaneJSON's.
-func PaneEnv(projectRoot string) ([]string, error) {
-	js, err := PaneJSON(projectRoot)
+func PaneEnv(projectRoot string, kind PaneKind) ([]string, error) {
+	js, err := PaneJSON(projectRoot, kind)
 	if js == "" {
 		return nil, err
 	}
@@ -347,12 +491,15 @@ func PaneEnv(projectRoot string) ([]string, error) {
 // RefreshShell is a POSIX shell prelude that re-renders EnvVar from
 // the host policy at exec time, so a pane respawned inside an existing
 // tmux session does not reuse the value the session was created with.
-// It leaves the inherited value alone when spore is not on PATH or
-// cannot render (an older spore without the subcommand, no
-// spore.toml), and clears it when the policy turns the sandbox off. stderr is
-// dropped: the agent takes the pane over right away.
+// Only coordinator launches use it, and it renders the coordinator
+// variant (--coordinator: tmux stays reachable); worker and role panes
+// are always new sessions, so they take the value rendered at spawn. It
+// leaves the inherited value alone when spore is not on PATH or cannot
+// render (an older spore without the subcommand, no spore.toml), and
+// clears it when the policy turns the sandbox off. stderr is dropped:
+// the agent takes the pane over right away.
 func RefreshShell(projectRoot string) string {
-	return `if command -v spore >/dev/null 2>&1 && _spore_sb=$(spore sandbox pane-settings --project ` +
+	return `if command -v spore >/dev/null 2>&1 && _spore_sb=$(spore sandbox pane-settings --coordinator --project ` +
 		shellQuote(projectRoot) + ` 2>/dev/null); then if [ -n "$_spore_sb" ]; then export ` + EnvVar +
 		`="$_spore_sb"; else unset ` + EnvVar + `; fi; fi; `
 }

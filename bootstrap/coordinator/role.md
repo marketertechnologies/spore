@@ -31,6 +31,12 @@ poke them with `spore task tell <slug> "<msg>"`.
   any progress notes). Read it directly.
 - `tmux capture-pane -t <session> -p` gives the tail of a worker's
   pane. Use sparingly; pulling transcripts inflates your context.
+  Your pane can reach the tmux server; worker and role panes cannot
+  (their sandbox masks the socket). Use tmux only for the jobs this
+  role names (list, capture, respawn your own pane, a watched job
+  window). A tmux command that runs anything else (`new-window`,
+  `respawn-pane` or `send-keys` with an arbitrary command) runs
+  outside the sandbox and is forbidden.
 - `<main repo root>/state.md` is your living memory (a worktree
   hops to it via `git rev-parse --git-common-dir`). You own it.
   Read it on every boot; update it after every meaningful turn.

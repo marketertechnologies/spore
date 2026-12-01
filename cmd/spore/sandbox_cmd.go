@@ -14,8 +14,8 @@ import (
 const sandboxUsage = `spore sandbox - Claude Code sandbox settings for spore panes
 
 Usage:
-  spore sandbox settings [--project DIR]
-  spore sandbox pane-settings [--project DIR]
+  spore sandbox settings [--project DIR] [--coordinator]
+  spore sandbox pane-settings [--project DIR] [--coordinator]
   spore sandbox import --project DIR [--disable]
   spore sandbox prepare [DIR]
 
@@ -31,8 +31,13 @@ Subcommands:
             What a pane launches with: like settings, but it exits 1
             when DIR has no spore.toml, and it prepares DIR's checkout
             like prepare.
-            Coordinator launches run it at exec time so a respawn picks
-            up policy changes.
+            Coordinator launches run it (with --coordinator) at exec
+            time so a respawn picks up policy changes.
+            Without --coordinator the JSON also masks the tmux socket
+            directory and the other host control sockets (docker,
+            podman, the systemd user bus) that exist now: worker and
+            role panes must not reach the tmux server. --coordinator
+            keeps them reachable.
   import    Copy DIR's spore.toml [sandbox] section into the host
             policy, held by the secrets broker. Root or the pilot group
             only (sudo spore sandbox import ...). Every value is
@@ -48,6 +53,13 @@ only, so an agent editing spore.toml changes nothing until an operator
 imports it. See docs/sandbox.md.
 `
 
+func paneKind(coordinator bool) sandbox.PaneKind {
+	if coordinator {
+		return sandbox.CoordinatorPane
+	}
+	return sandbox.WorkerPane
+}
+
 func runSandbox(args []string) int {
 	if len(args) == 0 {
 		fmt.Fprint(os.Stderr, sandboxUsage)
@@ -60,10 +72,11 @@ func runSandbox(args []string) int {
 	case "settings":
 		fs := flag.NewFlagSet("sandbox settings", flag.ContinueOnError)
 		project := fs.String("project", ".", "project root holding spore.toml")
+		coordinator := fs.Bool("coordinator", false, "render for a coordinator pane (tmux socket stays reachable)")
 		if err := fs.Parse(args[1:]); err != nil {
 			return 2
 		}
-		js, err := sandbox.PaneJSON(*project)
+		js, err := sandbox.PaneJSON(*project, paneKind(*coordinator))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "spore sandbox: %s: %v\n", *project, err)
 		}
@@ -74,6 +87,7 @@ func runSandbox(args []string) int {
 	case "pane-settings":
 		fs := flag.NewFlagSet("sandbox pane-settings", flag.ContinueOnError)
 		project := fs.String("project", ".", "project root holding spore.toml")
+		coordinator := fs.Bool("coordinator", false, "render for a coordinator pane (tmux socket stays reachable)")
 		if err := fs.Parse(args[1:]); err != nil {
 			return 2
 		}
@@ -81,7 +95,7 @@ func runSandbox(args []string) int {
 			fmt.Fprintf(os.Stderr, "spore sandbox: %v\n", err)
 			return 1
 		}
-		js, err := sandbox.PaneJSON(*project)
+		js, err := sandbox.PaneJSON(*project, paneKind(*coordinator))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "spore sandbox: %s: %v\n", *project, err)
 		}
