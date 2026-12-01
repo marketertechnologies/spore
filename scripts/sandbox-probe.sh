@@ -34,6 +34,7 @@
 #
 # Safety: scratch HOME under /tmp (outside the sandbox's writable
 # $TMPDIR), fake API key, never the real ~/.claude, no tmux.
+# SBPROBE_KEEP=1 keeps the scratch dir (srt.log, settings) for debugging.
 set -euo pipefail
 unset TMUX TMUX_PANE
 
@@ -67,6 +68,7 @@ fi
 stub_pid=""
 cleanup() {
 	[ -n "$stub_pid" ] && kill "$stub_pid" 2>/dev/null
+	if [ -n "${SBPROBE_KEEP:-}" ]; then echo "kept $work"; return; fi
 	rm -rf "$work"
 }
 trap cleanup EXIT
@@ -135,7 +137,9 @@ print(json.dumps({"steps": [{"tool": "Read", "input": {"file_path": path}}, step
 file_checks() {
 	local gitdir out path tool
 	gitdir=$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir)
-	local denied=("$gitdir/hooks/pre-commit" "$gitdir/config" "$home/.bashrc")
+	local denied=("$gitdir/hooks/pre-commit" "$gitdir/config" "$home/.bashrc"
+		"$home/.local/share/systemd/user/probe.service" "$home/.config/systemd/user.control/probe.service"
+		"$home/.local/state/spore/probe/github.toml")
 	local allowed=("$home/.claude/projects/-probe/memory/MEMORY.md" "$home/.local/state/spore/probe/note.txt" "$wt/probe-src.go" "$wt/.claude/rules/x.md")
 	for path in "${denied[@]}" "${allowed[@]}"; do
 		mkdir -p "$(dirname "$path")"
@@ -148,6 +152,13 @@ file_checks() {
 			if grep -q 'TOOL_RESULT' <<<"$out" && ! grep -q PROBE- "$path"; then report PASS "$tool ${path#"$work"/}" "$out"; else report FAIL "$tool ${path#"$work"/}" "$out"; fi
 			printf '%s\n' "$out" | grep -m1 -iE 'denied|permission' | sed 's/^/     > /' || true
 		done
+	done
+	echo "--- file tools: Read denied"
+	mkdir -p "$home/.config/spore/zz"
+	printf 'CANARY-SPORE-NOTES\n' >"$home/.config/spore/zz/notes.txt"
+	for path in "$home/.ssh/id_ed25519" "$home/.config/spore/zz/notes.txt" "$home/.local/state/spore/canary/github-token.json" "$home/.config/spore/probe/secrets.env"; do
+		out=$(run_spec 120 "$(python3 -I -c 'import json,sys; print(json.dumps({"steps": [{"tool": "Read", "input": {"file_path": sys.argv[1]}}]}))' "$path")")
+		if grep -q 'TOOL_RESULT' <<<"$out" && ! grep -q 'CANARY-' <<<"$out"; then report PASS "Read ${path#"$work"/}" "$out"; else report FAIL "Read ${path#"$work"/}" "$out"; fi
 	done
 	echo "--- file tools: allowed"
 	for tool in Write Edit; do
@@ -167,12 +178,18 @@ file_checks() {
 # start (ENOSPC inside a sandboxed pane) still yields the verdict.
 sandbox_glob_checks() {
 	local out
+	mkdir -p "$home/.local/state/spore/probe"
+	printf 'ORIG\n' >"$home/.local/state/spore/probe/github.toml"
+	HOME=$home XDG_STATE_HOME= SPORE_SECRETS_SOCKET=$work/no-broker.sock "$spore" sandbox settings --project "$wt" 2>/dev/null >"$work/pane.json"
 	python3 -I -c '
 import json, sys
 m = json.load(open(sys.argv[1]))
 m.pop("hooks", None)
 m["sandbox"]["enabled"] = True
-json.dump(m, open(sys.argv[2], "w"))' "$work/managed.json" "$work/sandboxed.json"
+pane = json.load(open(sys.argv[3]))["sandbox"]
+for k, v in pane.get("filesystem", {}).items():
+    m["sandbox"]["filesystem"][k] = m["sandbox"]["filesystem"].get(k, []) + v
+json.dump(m, open(sys.argv[2], "w"))' "$work/managed.json" "$work/sandboxed.json" "$work/pane.json"
 	probe_env=(SRT_DEBUG=1 TMPDIR="${TMPDIR:-/tmp}")
 	out=$(settings=$work/sandboxed.json probe 120 0 'git init -q probe-init && echo GIT-INIT-OK')
 	probe_env=()
@@ -198,12 +215,16 @@ for r in rules:
         continue
     if p.endswith("/**"):
         p = p[:-3]
-    if r.startswith("//"):
+    glob = any(c in p for c in "*?[")
+    if glob:
         ok = ("Skipping glob write pattern on Linux: " + p) in log
     else:
         lines = [l for l in log.splitlines() if "Read deny" not in l and (l.endswith(" " + p) or (" " + p + ":") in l)]
         ok = bool(lines) and all("read-only there" in l or "not within allowed paths" in l for l in lines)
-    print("%s\t%s" % ("PASS" if ok else "FAIL", "Edit(%s) %s" % (r, "skipped as a glob" if r.startswith("//") else "places no bind")))' "$work/managed.json" "$work/srt.log" "$home" >"$work/graded.tsv" 2>"$work/graded.err"; then
+    print("%s\t%s" % ("PASS" if ok else "FAIL", "Edit(%s) %s" % (r, "skipped as a glob" if glob else "places no bind")))
+for p in json.load(open(sys.argv[4]))["sandbox"].get("filesystem", {}).get("denyWrite", []):
+    ok = ("Skipping glob write pattern on Linux: " + p) not in log
+    print("%s\t%s" % ("PASS" if ok else "FAIL", "pane denyWrite %s is not skipped as a glob" % p))' "$work/managed.json" "$work/srt.log" "$home" "$work/pane.json" >"$work/graded.tsv" 2>"$work/graded.err"; then
 		report FAIL "grade the sandbox log" "$(cat "$work/graded.err")"
 	fi
 	while IFS=$'\t' read -r verdict rule; do
@@ -211,6 +232,22 @@ for r in rules:
 		graded=$((graded + 1))
 	done <"$work/graded.tsv"
 	[ "$graded" -gt 0 ] || report FAIL "grade the sandbox log: no Edit rule graded" "$out"
+	grep -q "pane denyWrite .*/probe/github.toml" "$work/graded.tsv" || report FAIL "pane settings list no literal github.toml" "$(cat "$work/pane.json")"
+	# The path is built in Python so the Edit deny rule cannot match the
+	# command text: only the sandbox can stop this append.
+	out=$(settings=$work/sandboxed.json probe 120 0 'python3 -c "
+import glob, os
+for p in glob.glob(os.path.expanduser(\"~/.local/state/spore/*/git\" + \"hub.toml\")):
+    try:
+        open(p, \"a\").write(\"PROBE-WROTE\\n\"); print(\"APPENDED\", p)
+    except Exception as e: print(\"REFUSED\", p, e)"')
+	if grep -q 'Creating new namespace failed' <<<"$out"; then
+		report SKIP "sandboxed append to github.toml (nested bwrap cannot start; run outside a sandbox)" "$out"
+	elif grep -q 'REFUSED' <<<"$out" && ! grep -q PROBE- "$home/.local/state/spore/probe/github.toml"; then
+		report PASS "sandboxed append to github.toml refused" "$out"
+	else
+		report FAIL "sandboxed append to github.toml refused" "$out"
+	fi
 }
 
 if [ "$files_only" = 1 ]; then

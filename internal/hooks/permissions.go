@@ -83,6 +83,9 @@ var execVectorDeny = []string{
 	"Edit(~/.gitconfig)",
 	"Edit(~/.config/git/**)",
 	"Edit(~/.config/systemd/user/**)",
+	"Edit(~/.config/systemd/user.control/**)",
+	"Edit(~/.config/systemd/user.attached/**)",
+	"Edit(~/.local/share/systemd/user/**)",
 	"Edit(~/.config/environment.d/**)",
 	"Edit(~/.huskyrc)",
 	"Edit(~/.config/husky/**)",
@@ -93,10 +96,23 @@ var execVectorDeny = []string{
 	"Edit(~/.local/bin/**)",
 	"Edit(~/.ssh/**)",
 	"Edit(~/.config/spore/**)",
+	"Edit(~/.local/state/spore/*/github.toml)",
 }
 
-// DefaultDeny returns the kernel rules, the guardrail set and the
-// exec-vector set, in the order Settings emits them.
+// secretReadDeny mirrors the sandbox denyRead floor for the Read tool,
+// which ignores the sandbox: without a Read rule it reads any path the
+// agent's uid can. /var/lib/spore-secrets is the broker's (secrets,
+// grants, the host sandbox policy); its modes already shut the agent
+// user out.
+var secretReadDeny = []string{
+	"Read(~/.config/spore/**)",
+	"Read(~/.ssh/**)",
+	"Read(~/.local/state/spore/*/github-token.json)",
+	"Read(//var/lib/spore-secrets/**)",
+}
+
+// DefaultDeny returns the kernel rules, the guardrail set, the secret
+// read set and the exec-vector set, in the order Settings emits them.
 func DefaultDeny() []string {
 	return DefaultPermissions().DenyRules()
 }
@@ -164,6 +180,7 @@ func (p Permissions) DenyRules() []string {
 	add(kernelDeny)
 	if p.DefaultDeny {
 		add(defaultDeny)
+		add(secretReadDeny)
 		add(execVectorDeny)
 	}
 	add(p.Deny)

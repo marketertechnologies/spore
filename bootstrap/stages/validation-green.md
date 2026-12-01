@@ -30,7 +30,7 @@ issues.
 - `tmux-socket-test` - tests that call tmux pass `-L <socket>`.
 - `spore-toml` - unknown `spore.toml` sections and keys (warning
   only; `spore config check` fails on them).
-- `sandbox-off` - `spore.toml` `[sandbox] enabled = false` (warning)
+- `sandbox-policy` - `spore.toml` `[sandbox]` unparseable or refused by the host policy (error); differs from the host policy, or the host policy turns the sandbox off (warning)
   or a `[sandbox]` section spore cannot parse (error).
 
 ## Exit criteria

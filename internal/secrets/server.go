@@ -29,8 +29,11 @@ type Server struct {
 	// under systemd). Defaults to os.Stderr.
 	Log io.Writer
 
-	agentUID int
-	pilotGID string
+	agentUID  int
+	agentHome string
+	pilotGID  string
+
+	policyMu sync.Mutex
 
 	mu     sync.Mutex
 	tokens map[string]ghapp.Token
@@ -56,6 +59,9 @@ func NewServer(cfg *Config) (*Server, error) {
 		if s.agentUID, err = strconv.Atoi(u.Uid); err != nil {
 			return nil, err
 		}
+	}
+	if u, err := user.LookupId(strconv.Itoa(s.agentUID)); err == nil {
+		s.agentHome = u.HomeDir
 	}
 	if cfg.PilotGroup != "" {
 		g, err := user.LookupGroup(cfg.PilotGroup)
@@ -230,6 +236,10 @@ func (s *Server) dispatch(c Caller, req Request, payload []byte) (Response, []by
 		return s.fetch(c, req)
 	case OpFleet:
 		return s.fleet(c, req), nil
+	case OpSandbox:
+		return s.sandboxPolicy(req)
+	case OpSandboxImport:
+		return s.sandboxImport(c, req), nil
 	}
 	return fail("unknown op %q", req.Op)
 }

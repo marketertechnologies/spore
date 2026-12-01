@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/versality/spore/internal/hooks"
+	"github.com/versality/spore/internal/sandbox"
 )
 
 type fakeHost struct {
@@ -105,6 +106,9 @@ func newEnv(t *testing.T) (Env, *fakeHost) {
 		Run:           f.run,
 		Render:        hooks.ManagedSettings,
 		FleetEnabled:  func() (bool, error) { return true, nil },
+		SandboxPolicy: func() (string, map[string]sandbox.Effective, error) {
+			return "", map[string]sandbox.Effective{"p": {Enabled: true, AllowDomains: []string{"a.example.com"}}}, nil
+		},
 	}
 	return env, f
 }
@@ -393,6 +397,33 @@ func TestCheckKillSwitch(t *testing.T) {
 	env.FleetEnabled = func() (bool, error) { return false, nil }
 	if r := find(t, Check(env), "kill switch"); r.Status != Warn {
 		t.Errorf("disabled = %+v", r)
+	}
+}
+
+func TestCheckSandboxPolicy(t *testing.T) {
+	env, _ := newEnv(t)
+	for _, tc := range []struct {
+		name     string
+		fileErr  string
+		projects map[string]sandbox.Effective
+		err      error
+		want     Status
+		detail   string
+	}{
+		{"no broker", "", nil, sandbox.ErrNoHostPolicy, Skip, "bare floor"},
+		{"old broker", "", nil, errors.New("unknown op"), Warn, "unknown op"},
+		{"broken file", "sandbox policy: unexpected EOF", nil, nil, Fail, "every project"},
+		{"dropped value", "", map[string]sandbox.Effective{"m": {Enabled: true, Problems: []string{`allow_domains "*" dropped: wildcard domain`}}}, nil, Fail, "m: allow_domains"},
+		{"opt-out", "", map[string]sandbox.Effective{"a": {Enabled: true}, "mf": {Enabled: false}}, nil, Warn, "mf"},
+		{"empty", "", map[string]sandbox.Effective{}, nil, Pass, "bare floor"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env.SandboxPolicy = func() (string, map[string]sandbox.Effective, error) { return tc.fileErr, tc.projects, tc.err }
+			r := find(t, Check(env), "sandbox policy")
+			if r.Status != tc.want || !strings.Contains(r.Detail, tc.detail) {
+				t.Errorf("%+v, want %s with %q", r, tc.want, tc.detail)
+			}
+		})
 	}
 }
 

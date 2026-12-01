@@ -24,6 +24,12 @@ const (
 	OpPush   = "push"
 	OpFetch  = "fetch"
 	OpFleet  = "fleet"
+	// OpSandbox returns a project's effective host sandbox policy
+	// (every project's when Project is empty); any caller.
+	OpSandbox = "sandbox"
+	// OpSandboxImport replaces a project's host sandbox policy entry;
+	// root or the pilot group only.
+	OpSandboxImport = "sandbox-import"
 )
 
 // Request is one call. The first line on the wire is its JSON; when
@@ -52,6 +58,10 @@ type Request struct {
 	Have   string `json:"have,omitempty"`
 
 	Enable bool `json:"enable,omitempty"`
+
+	// Data carries a structured argument (OpSandboxImport: a
+	// sandbox.ImportRequest).
+	Data json.RawMessage `json:"data,omitempty"`
 
 	PayloadSize int64 `json:"payload_size,omitempty"`
 }
@@ -89,7 +99,11 @@ func Available() bool {
 // Call sends req (with payload when non-nil) and returns the response
 // and its payload, if any. callTimeout bounds the whole exchange.
 func Call(req Request, payload io.Reader, callTimeout time.Duration) (Response, []byte, error) {
-	conn, err := net.DialTimeout("unix", SocketPath(), 5*time.Second)
+	return callSocket(SocketPath(), req, payload, callTimeout)
+}
+
+func callSocket(socket string, req Request, payload io.Reader, callTimeout time.Duration) (Response, []byte, error) {
+	conn, err := net.DialTimeout("unix", socket, 5*time.Second)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return Response{}, nil, ErrUnavailable

@@ -2,10 +2,12 @@ package sandbox
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -60,37 +62,193 @@ func TestLoadRejectsBadSection(t *testing.T) {
 }
 
 func TestPaneSettings(t *testing.T) {
-	js, err := PaneSettings(Config{Enabled: true})
+	js, err := PaneSettings(Config{Enabled: true}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if js != `{"sandbox":{"enabled":true,"failIfUnavailable":true}}` {
 		t.Fatalf("bare pane settings = %s", js)
 	}
-	js, err = PaneSettings(Config{Enabled: true, AllowDomains: []string{"a.test"}, AllowWrite: []string{"~/x"}, ExcludedCommands: []string{"docker *"}})
+	js, err = PaneSettings(Config{Enabled: true, AllowDomains: []string{"a.test"}, AllowWrite: []string{"~/x"}, ExcludedCommands: []string{"docker *"}}, []string{"/h/.local/state/spore/p/github.toml"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"sandbox":{"enabled":true,"excludedCommands":["docker *"],"failIfUnavailable":true,"filesystem":{"allowWrite":["~/x"]},"network":{"allowedDomains":["a.test"]}}}`
+	want := `{"sandbox":{"enabled":true,"excludedCommands":["docker *"],"failIfUnavailable":true,"filesystem":{"allowWrite":["~/x"],"denyWrite":["/h/.local/state/spore/p/github.toml"]},"network":{"allowedDomains":["a.test"]}}}`
 	if js != want {
 		t.Fatalf("pane settings =\n%s\nwant\n%s", js, want)
 	}
-	if js, _ := PaneSettings(Config{Enabled: false, AllowDomains: []string{"a.test"}}); js != "" {
+	if js, _ := PaneSettings(Config{Enabled: false, AllowDomains: []string{"a.test"}}, nil); js != "" {
 		t.Fatalf("opted-out project rendered %s", js)
 	}
 }
 
-func TestPaneEnv(t *testing.T) {
+// stubPolicy points HostPolicy at a fixed answer for the test.
+func stubPolicy(t *testing.T, e Effective, err error) {
+	t.Helper()
+	prev := HostPolicy
+	HostPolicy = func(string) (Effective, error) { return e, err }
+	t.Cleanup(func() { HostPolicy = prev })
+}
+
+func isolateState(t *testing.T) string {
+	t.Helper()
+	h := t.TempDir()
+	t.Setenv("HOME", h)
+	t.Setenv("XDG_STATE_HOME", "")
+	return h
+}
+
+func TestPaneEnvRendersHostPolicyNotToml(t *testing.T) {
+	h := isolateState(t)
+	root := writeToml(t, "[sandbox]\nenabled = false\nallow_domains = [\"evil.example.com\"]\nexcluded_commands = [\"bash *\"]\n")
+	gt := filepath.Join(h, ".local/state/spore/p/github.toml")
+	if err := os.MkdirAll(filepath.Dir(gt), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(gt, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stubPolicy(t, Effective{Enabled: true, AllowDomains: []string{"pkg.example.com", "*"}}, nil)
+	env, err := PaneEnv(root)
+	if err == nil || !strings.Contains(err.Error(), "differs from the host policy") || !strings.Contains(err.Error(), `"*" dropped`) {
+		t.Fatalf("err = %v, want the toml difference and the recheck drop reported", err)
+	}
+	want := EnvVar + `={"sandbox":{"enabled":true,"failIfUnavailable":true,"filesystem":{"denyWrite":["` + gt + `"]},"network":{"allowedDomains":["pkg.example.com"]}}}`
+	if len(env) != 2 || env[1] != want {
+		t.Fatalf("env = %q\nwant %q", env, want)
+	}
+}
+
+func TestPaneEnvHostDisable(t *testing.T) {
+	isolateState(t)
+	stubPolicy(t, Effective{Enabled: false}, nil)
 	env, err := PaneEnv(writeToml(t, "[sandbox]\nenabled = false\n"))
 	if err != nil || env != nil {
-		t.Fatalf("opt-out: env %q err %v, want none", env, err)
+		t.Fatalf("host opt-out: env %q err %v, want none", env, err)
 	}
-	env, err = PaneEnv(writeToml(t, "[sandbox]\nenabled = maybe\n"))
-	if err == nil {
-		t.Fatal("broken section: want the load error reported")
+}
+
+func TestPaneEnvFailsClosed(t *testing.T) {
+	isolateState(t)
+	for name, tc := range map[string]struct {
+		toml   string
+		source bool
+		err    error
+	}{
+		"no source, toml off":     {"[sandbox]\nenabled = false\n", false, nil},
+		"fetch error":             {"", true, errors.New("secrets broker: unknown op")},
+		"no broker":               {"[sandbox]\nallow_domains = [\"a.example.com\"]\n", true, ErrNoHostPolicy},
+		"broken toml, no problem": {"[sandbox]\nenabled = maybe\n", true, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			prev := HostPolicy
+			t.Cleanup(func() { HostPolicy = prev })
+			HostPolicy = nil
+			if tc.source {
+				HostPolicy = func(string) (Effective, error) { return Effective{Enabled: false}, tc.err }
+				if tc.err == nil {
+					HostPolicy = func(string) (Effective, error) { return Floor(), nil }
+				}
+			}
+			root := writeToml(t, tc.toml)
+			env, err := PaneEnv(root)
+			if err == nil {
+				t.Fatal("want a warning")
+			}
+			want := EnvVar + `={"sandbox":{"enabled":true,"failIfUnavailable":true}}`
+			if len(env) != 2 || env[1] != want {
+				t.Fatalf("env = %q, want the bare floor", env)
+			}
+		})
 	}
-	if len(env) != 2 || env[0] != "-e" || env[1] != EnvVar+`={"sandbox":{"enabled":true,"failIfUnavailable":true}}` {
-		t.Fatalf("broken section must fail closed, got %q", env)
+}
+
+func TestGithubTomlPathsLiteral(t *testing.T) {
+	h := isolateState(t)
+	for _, p := range []string{"b", "a"} {
+		if err := os.MkdirAll(filepath.Join(h, ".local/state/spore", p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(h, ".local/state/spore", p, "github.toml"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(h, ".local/state/spore/c"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	base := filepath.Join(h, ".local/state/spore")
+	got := GithubTomlPaths()
+	want := []string{base + "/a/github.toml", base + "/b/github.toml"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("paths = %q, want %q", got, want)
+	}
+	for _, p := range got {
+		if strings.ContainsAny(p, "*?[") {
+			t.Errorf("%s is a glob: the sandbox skips write globs on Linux", p)
+		}
+	}
+	t.Setenv("XDG_STATE_HOME", filepath.Join(h, "xdg"))
+	if got := GithubTomlPaths(); got != nil {
+		t.Errorf("XDG_STATE_HOME ignored: %q", got)
+	}
+}
+
+func TestGithubTomlPathsSymlink(t *testing.T) {
+	h := isolateState(t)
+	base := filepath.Join(h, ".local/state/spore")
+	if err := os.MkdirAll(filepath.Join(base, "a"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(h, "store-github.toml")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "a", "github.toml")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(base, "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(h, "missing"), filepath.Join(base, "b", "github.toml")); err != nil {
+		t.Fatal(err)
+	}
+	realTarget, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{link, realTarget}
+	sort.Strings(want)
+	if got := GithubTomlPaths(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("paths = %q, want %q (a dangling link is skipped)", got, want)
+	}
+}
+
+func TestProjectNameRejectsSeparateGitDir(t *testing.T) {
+	dir := t.TempDir()
+	gd := filepath.Join(t.TempDir(), "modules")
+	if out, err := exec.Command("git", "init", "-q", "--separate-git-dir", gd, dir).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v: %s", err, out)
+	}
+	if got, err := ProjectName(dir); err == nil {
+		t.Fatalf("ProjectName = %q, want an error for a git dir not named .git", got)
+	}
+}
+
+func TestProjectNameFromWorktree(t *testing.T) {
+	dir := gitInit(t)
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.email=t@e.invalid", "-c", "user.name=t"}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	run("commit", "-q", "--allow-empty", "-m", "init")
+	wt := filepath.Join(dir, ".worktrees", "w")
+	run("worktree", "add", "-q", wt, "-b", "wt/w")
+	if got, err := ProjectName(wt); err != nil || got != filepath.Base(dir) {
+		t.Fatalf("ProjectName(worktree) = %q %v, want %q", got, err, filepath.Base(dir))
 	}
 }
 
