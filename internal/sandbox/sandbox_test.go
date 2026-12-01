@@ -100,13 +100,19 @@ func isolateState(t *testing.T) string {
 func TestPaneEnvRendersHostPolicyNotToml(t *testing.T) {
 	h := isolateState(t)
 	root := writeToml(t, "[sandbox]\nenabled = false\nallow_domains = [\"evil.example.com\"]\nexcluded_commands = [\"bash *\"]\n")
-	name := filepath.Base(root)
+	gt := filepath.Join(h, ".local/state/spore/p/github.toml")
+	if err := os.MkdirAll(filepath.Dir(gt), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(gt, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	stubPolicy(t, Effective{Enabled: true, AllowDomains: []string{"pkg.example.com", "*"}}, nil)
 	env, err := PaneEnv(root)
 	if err == nil || !strings.Contains(err.Error(), "differs from the host policy") || !strings.Contains(err.Error(), `"*" dropped`) {
 		t.Fatalf("err = %v, want the toml difference and the recheck drop reported", err)
 	}
-	want := EnvVar + `={"sandbox":{"enabled":true,"failIfUnavailable":true,"filesystem":{"denyWrite":["` + h + `/.local/state/spore/` + name + `/github.toml"]},"network":{"allowedDomains":["pkg.example.com"]}}}`
+	want := EnvVar + `={"sandbox":{"enabled":true,"failIfUnavailable":true,"filesystem":{"denyWrite":["` + gt + `"]},"network":{"allowedDomains":["pkg.example.com"]}}}`
 	if len(env) != 2 || env[1] != want {
 		t.Fatalf("env = %q\nwant %q", env, want)
 	}
@@ -122,7 +128,7 @@ func TestPaneEnvHostDisable(t *testing.T) {
 }
 
 func TestPaneEnvFailsClosed(t *testing.T) {
-	h := isolateState(t)
+	isolateState(t)
 	for name, tc := range map[string]struct {
 		toml   string
 		source bool
@@ -148,7 +154,7 @@ func TestPaneEnvFailsClosed(t *testing.T) {
 			if err == nil {
 				t.Fatal("want a warning")
 			}
-			want := EnvVar + `={"sandbox":{"enabled":true,"failIfUnavailable":true,"filesystem":{"denyWrite":["` + h + `/.local/state/spore/` + filepath.Base(root) + `/github.toml"]}}}`
+			want := EnvVar + `={"sandbox":{"enabled":true,"failIfUnavailable":true}}`
 			if len(env) != 2 || env[1] != want {
 				t.Fatalf("env = %q, want the bare floor", env)
 			}
@@ -166,9 +172,12 @@ func TestGithubTomlPathsLiteral(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := os.MkdirAll(filepath.Join(h, ".local/state/spore/c"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	base := filepath.Join(h, ".local/state/spore")
-	got := GithubTomlPaths("c")
-	want := []string{base + "/c/github.toml", base + "/a/github.toml", base + "/b/github.toml"}
+	got := GithubTomlPaths()
+	want := []string{base + "/a/github.toml", base + "/b/github.toml"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("paths = %q, want %q", got, want)
 	}
@@ -178,7 +187,7 @@ func TestGithubTomlPathsLiteral(t *testing.T) {
 		}
 	}
 	t.Setenv("XDG_STATE_HOME", filepath.Join(h, "xdg"))
-	if got := GithubTomlPaths("c"); got[0] != filepath.Join(h, "xdg/spore/c/github.toml") {
+	if got := GithubTomlPaths(); got != nil {
 		t.Errorf("XDG_STATE_HOME ignored: %q", got)
 	}
 }

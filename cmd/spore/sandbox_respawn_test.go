@@ -95,14 +95,33 @@ func policyBroker(t *testing.T, root string, pp *sandbox.ProjectPolicy, raw stri
 	return sock
 }
 
-// floorWith is the pane JSON a project gets under home: the given
-// "network" or "" plus its literal github.toml denyWrite.
+// floorWith is the pane JSON a project gets under home, which holds a
+// github.toml for root's project: the given "network" or "" plus that
+// file as a literal denyWrite.
 func floorWith(home, root, network string) string {
-	js := `{"sandbox":{"enabled":true,"failIfUnavailable":true,"filesystem":{"denyWrite":["` + home + `/.local/state/spore/` + filepath.Base(root) + `/github.toml"]}`
+	js := `{"sandbox":{"enabled":true,"failIfUnavailable":true,"filesystem":{"denyWrite":["` + githubToml(home, root) + `"]}`
 	if network != "" {
 		js += `,"network":` + network
 	}
 	return js + `}}`
+}
+
+func githubToml(home, root string) string {
+	return filepath.Join(home, ".local", "state", "spore", filepath.Base(root), "github.toml")
+}
+
+// stateHome is a HOME holding a github.toml for root's project.
+func stateHome(t *testing.T, root string) string {
+	t.Helper()
+	home := t.TempDir()
+	p := githubToml(home, root)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return home
 }
 
 var pkgDomain = &sandbox.ProjectPolicy{AllowDomains: []sandbox.Extra{{Value: "pkg.example.com"}}}
@@ -146,7 +165,7 @@ func TestCoordinatorRespawnRendersCurrentSandbox(t *testing.T) {
 				writeSporeToml(t, root, c.toml)
 			}
 			sock := policyBroker(t, root, c.policy, c.raw)
-			home := t.TempDir()
+			home := stateHome(t, root)
 			bin, argsFile := launchBin(t)
 			t.Setenv(fleet.CoordinatorAgentEnv, filepath.Join(bin, "claude"))
 			t.Setenv("SPORE_COORDINATOR_ROLE", filepath.Join(root, "no-role.md"))
@@ -180,7 +199,7 @@ func TestCoordinatorRespawnRendersCurrentSandbox(t *testing.T) {
 func TestSandboxPaneSettingsFailsClosed(t *testing.T) {
 	root := t.TempDir()
 	writeSporeToml(t, root, "[sandbox]\nallow_domains = [\"pkg.example.com\"]\n")
-	home := t.TempDir()
+	home := stateHome(t, root)
 	bin, _ := launchBin(t)
 	cmd := exec.Command(filepath.Join(bin, "spore"), "sandbox", "pane-settings", "--project", root)
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "SPORE_SECRETS_SOCKET=" + policyBroker(t, root, nil, `{"version":9}`)}
@@ -202,7 +221,7 @@ func TestSandboxPaneSettingsFailsClosed(t *testing.T) {
 func TestSandboxSettingsRecheck(t *testing.T) {
 	root := t.TempDir()
 	writeSporeToml(t, root, "")
-	home := t.TempDir()
+	home := stateHome(t, root)
 	bin, _ := launchBin(t)
 	pp := &sandbox.ProjectPolicy{AllowDomains: []sandbox.Extra{{Value: "*"}}, ExcludedCommands: []sandbox.Extra{{Value: "bash *"}}}
 	cmd := exec.Command(filepath.Join(bin, "spore"), "sandbox", "settings", "--project", root)
@@ -267,7 +286,7 @@ func TestCoordinatorLaunchShimRendersCurrentSandbox(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			root := t.TempDir()
 			writeSporeToml(t, root, "[sandbox]\nenabled = false\n")
-			home := t.TempDir()
+			home := stateHome(t, root)
 			want := ""
 			if c.wantFlag {
 				want = floorWith(home, root, c.network)

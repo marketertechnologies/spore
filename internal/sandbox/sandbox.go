@@ -279,11 +279,13 @@ func PaneSettings(c Config, denyWrite []string) (string, error) {
 	return string(b), nil
 }
 
-// GithubTomlPaths lists, as literal paths, every project's github.toml
-// under the spore state dir plus project's own (which may not exist
-// yet). The floor's glob entry is dropped on Linux, where the sandbox
-// runtime skips write globs, so panes carry these instead.
-func GithubTomlPaths(project string) []string {
+// GithubTomlPaths lists every existing github.toml under the spore
+// state dir as a literal path. The floor's glob entry is dropped on
+// Linux, where the sandbox runtime skips write globs, so panes carry
+// these instead. Only existing files: for an absent path the runtime
+// mounts an empty read-only dir over the first missing parent, which
+// would hide a project's whole state dir.
+func GithubTomlPaths() []string {
 	base := os.Getenv("XDG_STATE_HOME")
 	if base == "" {
 		home, err := os.UserHomeDir()
@@ -292,23 +294,14 @@ func GithubTomlPaths(project string) []string {
 		}
 		base = filepath.Join(home, ".local", "state")
 	}
-	base = filepath.Join(base, "spore")
-	seen := map[string]bool{}
+	matches, _ := filepath.Glob(filepath.Join(base, "spore", "*", "github.toml"))
 	var out []string
-	add := func(p string) {
-		if !seen[p] {
-			seen[p] = true
-			out = append(out, p)
+	for _, m := range matches {
+		if fi, err := os.Lstat(m); err == nil && fi.Mode().IsRegular() {
+			out = append(out, m)
 		}
 	}
-	if project != "" {
-		add(filepath.Join(base, project, "github.toml"))
-	}
-	matches, _ := filepath.Glob(filepath.Join(base, "*", "github.toml"))
-	sort.Strings(matches)
-	for _, m := range matches {
-		add(m)
-	}
+	sort.Strings(out)
 	return out
 }
 
@@ -318,8 +311,7 @@ func GithubTomlPaths(project string) []string {
 // "" JSON and the sandbox on means rendering itself failed.
 func PaneJSON(projectRoot string) (string, error) {
 	e, resolveErr := Resolve(projectRoot)
-	name, _ := ProjectName(projectRoot)
-	js, err := PaneSettings(e.Config(), GithubTomlPaths(name))
+	js, err := PaneSettings(e.Config(), GithubTomlPaths())
 	if err != nil {
 		return "", err
 	}

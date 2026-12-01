@@ -21,6 +21,7 @@ Without the broker, agents run as the user that owns `~/.config/spore/**` and th
 /var/lib/spore-secrets/secrets/<project>/github.toml  app_id, installation_id, private_key (and api_url)
 /var/lib/spore-secrets/secrets/<project>/app.pem      the App key; private_key = "app.pem" resolves here
 /var/lib/spore-secrets/state/                         audit.log, grants.json, git/<project>.git
+/var/lib/spore-secrets/state/sandbox-policy.json      host sandbox policy (docs/sandbox.md)
 /var/lib/spore-fleet/fleet-enabled                    kill-switch flag
 ```
 
@@ -96,7 +97,8 @@ The broker hides values; it cannot make an unsafe command safe. Narrow every pat
 
 - **Agents** (any caller with `SPORE_TASK_SLUG`: workers, role-loop agents, and coordinators, whose panes carry `SPORE_TASK_SLUG=coordinator`): their own project's profiles plus live grants. Grant another project's coordinator a profile with the slug `coordinator`.
 - **A caller with no `SPORE_TASK_SLUG`** (a plain shell as the agent user): every profile, every project.
-- **Pilots and root**: everything, plus `grant`, `revoke` and re-enabling the fleet.
+- **Pilots and root**: everything, plus `grant`, `revoke`, re-enabling the fleet and changing the host sandbox policy (`sudo spore sandbox import`).
+- **Any caller** reads a project's effective sandbox policy (`op sandbox`): it is what that project's panes launch with, not a secret.
 
 ```
 sudo spore secrets grant <task-slug> <profile> --for 2h [--project <name>]
