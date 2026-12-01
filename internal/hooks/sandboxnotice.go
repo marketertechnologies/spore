@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/versality/spore/internal/events"
 	"github.com/versality/spore/internal/task"
@@ -21,6 +22,8 @@ type SandboxNotice struct {
 	Change    string
 	Reason    string
 	Requester string
+	// Also are further tasks that asked for the same change.
+	Also      []string
 	Status    string
 	DecidedBy string
 	// DecisionReason is the approver's reason for a denial.
@@ -43,10 +46,14 @@ func sandboxClaim(kind string, n SandboxNotice) string {
 
 func clip(s string, n int) string {
 	s = oneLine(strings.TrimSpace(s))
-	if len(s) > n {
-		return s[:n] + "..."
+	if len(s) <= n {
+		return s
 	}
-	return s
+	cut := n
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "..."
 }
 
 // NoticeSandboxRequest tells the operator (every attached tmux client)
@@ -61,7 +68,8 @@ func NoticeSandboxRequest(projectRoot string, n SandboxNotice) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	ok, err := claimAlert(sandboxClaim("sandbox-request", n), alertNow().Format(time.RFC3339)+" "+n.Change)
+	claim := sandboxClaim("sandbox-request", n)
+	ok, err := claimAlert(claim, alertNow().Format(time.RFC3339)+" "+n.Change)
 	if err != nil || !ok {
 		return err
 	}
@@ -70,10 +78,6 @@ func NoticeSandboxRequest(projectRoot string, n SandboxNotice) error {
 		by = "an agent"
 	}
 	reason := clip(n.Reason, 200)
-	task.RecordEvent(projectRoot, events.Event{
-		Kind: events.SandboxRequest, Slug: n.Requester, Detail: n.Change,
-		Fields: map[string]string{"id": n.ID},
-	})
 	var errs []error
 	errs = append(errs, displayToOperator(fmt.Sprintf(
 		"spore: [%s] sandbox request %s from %s: %s (%s). Approve: sudo spore sandbox approve %s",
@@ -83,7 +87,16 @@ func NoticeSandboxRequest(projectRoot string, n SandboxNotice) error {
 			"(root or the sandbox approver group; you cannot): tell the operator it is waiting "+
 			"(`spore sandbox requests` lists it, `sudo spore sandbox approve %s` approves). "+
 			"The requester is told when it is decided.", n.ID, by, n.Change, reason, n.ID)))
-	return errors.Join(errs...)
+	if err := errors.Join(errs...); err != nil {
+		// Release the claim so the next pass tells them again.
+		_ = os.Remove(claim)
+		return err
+	}
+	task.RecordEvent(projectRoot, events.Event{
+		Kind: events.SandboxRequest, Slug: n.Requester, Detail: n.Change,
+		Fields: map[string]string{"id": n.ID},
+	})
+	return nil
 }
 
 // NoticeSandboxDecision tells the requester's inbox and the
@@ -97,12 +110,15 @@ func NoticeSandboxDecision(projectRoot string, n SandboxNotice) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	ok, err := claimAlert(sandboxClaim("sandbox-decision", n), alertNow().Format(time.RFC3339)+" "+n.Status)
+	claim := sandboxClaim("sandbox-decision", n)
+	ok, err := claimAlert(claim, alertNow().Format(time.RFC3339)+" "+n.Status)
 	if err != nil || !ok {
 		return err
 	}
 	msg := fmt.Sprintf("Sandbox request %s (%s) was %s by %s", n.ID, n.Change, n.Status, n.DecidedBy)
 	switch {
+	case n.Status == "expired":
+		msg = fmt.Sprintf("Sandbox request %s (%s) expired undecided; ask again if you still need it.", n.ID, n.Change)
 	case n.Status == "approved" && n.ExpiresAt.IsZero():
 		msg += ". It applies from the next pane launch (a worker or role loop must be respawned to pick it up)."
 	case n.Status == "approved":
@@ -112,19 +128,28 @@ func NoticeSandboxDecision(projectRoot string, n SandboxNotice) error {
 	default:
 		msg += "."
 	}
-	fields := map[string]string{"id": n.ID, "status": n.Status, "by": n.DecidedBy}
-	task.RecordEvent(projectRoot, events.Event{Kind: events.SandboxDecision, Slug: n.Requester, Detail: n.Change, Fields: fields})
 	var errs []error
 	errs = append(errs, NotifyCoordinatorEvent(n.Project, SandboxDecisionSource, msg))
-	if n.Requester != "" && n.Requester != "coordinator" {
-		errs = append(errs, tellTaskIfLive(projectRoot, n.Requester, msg))
+	for _, slug := range append([]string{n.Requester}, n.Also...) {
+		if slug != "" && slug != "coordinator" {
+			errs = append(errs, tellTaskIfLive(projectRoot, slug, msg))
+		}
 	}
-	return errors.Join(errs...)
+	if err := errors.Join(errs...); err != nil {
+		_ = os.Remove(claim)
+		return err
+	}
+	fields := map[string]string{"id": n.ID, "status": n.Status, "by": n.DecidedBy}
+	task.RecordEvent(projectRoot, events.Event{Kind: events.SandboxDecision, Slug: n.Requester, Detail: n.Change, Fields: fields})
+	return nil
 }
 
 // tellTaskIfLive writes msg to slug's inbox when that task has a state
 // dir; a finished or unknown task is not resurrected.
 func tellTaskIfLive(projectRoot, slug, msg string) error {
+	if !plainSlug(slug) {
+		return nil
+	}
 	state, err := task.StateDirForProject(projectRoot)
 	if err != nil {
 		return err
@@ -155,4 +180,10 @@ func ForgetSandboxNotices(project string, live map[string]bool) {
 			}
 		}
 	}
+}
+
+// plainSlug reports whether slug is one path segment: the broker
+// already filters labels, but a slug becomes a path here.
+func plainSlug(slug string) bool {
+	return slug != "" && slug != "." && slug != ".." && !strings.ContainsAny(slug, `/\`) && !strings.ContainsRune(slug, 0)
 }

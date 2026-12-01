@@ -258,7 +258,7 @@ func (s *Server) dispatch(c Caller, req Request, payload []byte) (Response, []by
 	case OpSandboxRequest:
 		return s.sandboxRequest(c, req), nil
 	case OpSandboxRequests:
-		return s.sandboxRequests(req)
+		return s.sandboxRequests(c, req)
 	case OpSandboxApprove:
 		return s.sandboxApprove(c, req), nil
 	case OpSandboxDeny:

@@ -61,15 +61,28 @@ func ValidateChange(kind, value, home string) error {
 	return fmt.Errorf("unknown change kind %q (want one of %s)", kind, strings.Join(Kinds, ", "))
 }
 
+// longer reports whether a outlasts b (no expiry outlasts any).
+func longer(a, b Approval) bool {
+	switch {
+	case b.ExpiresAt == nil:
+		return false
+	case a.ExpiresAt == nil:
+		return true
+	}
+	return a.ExpiresAt.After(*b.ExpiresAt)
+}
+
 // Apply adds one approved change to project's entry, stamped with ap,
-// after validating it again against home. A value already present is
-// replaced by the new approval; expired entries are dropped.
-func (pol *Policy) Apply(project, kind, value string, ap Approval, home string, now time.Time) error {
+// after validating it again against home, and returns the approval now
+// in force. A value already present keeps whichever approval lasts
+// longer, so approving a duplicate never shortens an existing approval;
+// expired entries are dropped.
+func (pol *Policy) Apply(project, kind, value string, ap Approval, home string, now time.Time) (Approval, error) {
 	if !ValidProjectName(project) {
-		return fmt.Errorf("sandbox policy: bad project name %q", project)
+		return Approval{}, fmt.Errorf("sandbox policy: bad project name %q", project)
 	}
 	if err := ValidateChange(kind, value, home); err != nil {
-		return fmt.Errorf("sandbox policy: refused: %w", err)
+		return Approval{}, fmt.Errorf("sandbox policy: refused: %w", err)
 	}
 	if pol.Projects == nil {
 		pol.Projects = map[string]*ProjectPolicy{}
@@ -85,11 +98,15 @@ func (pol *Policy) Apply(project, kind, value string, ap Approval, home string, 
 	if pp.Disabled != nil && pp.Disabled.expired(now) {
 		pp.Disabled = nil
 	}
+	inForce := ap
 	put := func(xs []Extra) []Extra {
 		out := make([]Extra, 0, len(xs)+1)
 		for _, x := range xs {
 			if x.Value != value {
 				out = append(out, x)
+			} else if longer(x.Approval, ap) {
+				inForce = x.Approval
+				return xs
 			}
 		}
 		return append(out, Extra{Value: value, Approval: ap})
@@ -102,10 +119,14 @@ func (pol *Policy) Apply(project, kind, value string, ap Approval, home string, 
 	case KindExcludeCommand:
 		pp.ExcludedCommands = put(pp.ExcludedCommands)
 	case KindDisableSandbox:
-		a := ap
-		pp.Disabled = &a
+		if pp.Disabled != nil && longer(*pp.Disabled, ap) {
+			inForce = *pp.Disabled
+		} else {
+			a := ap
+			pp.Disabled = &a
+		}
 	}
-	return nil
+	return inForce, nil
 }
 
 func live(xs []Extra, now time.Time) []Extra {

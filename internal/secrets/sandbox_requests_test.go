@@ -73,7 +73,7 @@ func TestSandboxRequestRefusesInvalidChanges(t *testing.T) {
 	if _, err := os.Stat(s.requestsPath()); !os.IsNotExist(err) {
 		t.Fatalf("a refused request reached the store: %v", err)
 	}
-	resp, _ := s.dispatch(agent, Request{Op: OpSandboxRequests}, nil)
+	resp, _ := s.dispatch(agent, Request{Op: OpSandboxRequests, Project: "alpha"}, nil)
 	if string(resp.Data) != "[]" {
 		t.Fatalf("pending = %s", resp.Data)
 	}
@@ -97,16 +97,33 @@ func TestSandboxRequestQueuesAndDedups(t *testing.T) {
 	if odd.Requester != "" || odd.Session != "" {
 		t.Fatalf("odd labels kept: %+v", odd)
 	}
+	// One task cannot fill the project's slots; the project ceiling
+	// still holds across tasks.
 	for i := 0; ; i++ {
-		_, resp := request(t, s, agent, "beta", "t", domainReq("h"+strings.Repeat("a", i+1)+".example.com"))
+		_, resp := request(t, s, agent, "beta", "one-task", domainReq("h"+strings.Repeat("a", i+1)+".example.com"))
 		if resp.Error != "" {
-			if i != maxPendingPerProj || !strings.Contains(resp.Error, "already pending") {
-				t.Fatalf("cap hit at %d: %s", i, resp.Error)
+			if i != maxPendingPerAgent || !strings.Contains(resp.Error, "your requests") {
+				t.Fatalf("per-task cap hit at %d: %s", i, resp.Error)
+			}
+			break
+		}
+		if i > maxPendingPerAgent {
+			t.Fatal("no per-task cap")
+		}
+	}
+	if _, resp := request(t, s, agent, "beta", "other-task", domainReq("fresh.example.com")); resp.Error != "" {
+		t.Fatalf("one task's flood blocked another: %s", resp.Error)
+	}
+	for i := 0; ; i++ {
+		_, resp := request(t, s, agent, "beta", "task-"+strings.Repeat("x", i%3)+string(rune('a'+i%26))+string(rune('a'+i/26)), domainReq("p"+strings.Repeat("b", i+1)+".example.com"))
+		if resp.Error != "" {
+			if !strings.Contains(resp.Error, "already pending for beta") {
+				t.Fatalf("project ceiling hit with %s", resp.Error)
 			}
 			break
 		}
 		if i > maxPendingPerProj {
-			t.Fatal("no pending cap")
+			t.Fatal("no project ceiling")
 		}
 	}
 	if _, resp := request(t, s, agent, "alpha", "t", domainReq("still.example.com")); resp.Error != "" {
@@ -264,7 +281,7 @@ func TestSandboxApproveConcurrent(t *testing.T) {
 	same, _ := request(t, s, agent, "alpha", "t1", domainReq("same.example.com"))
 	var ids []string
 	for _, h := range []string{"a", "b", "c", "d", "e", "f"} {
-		r, resp := request(t, s, agent, "alpha", "t1", domainReq(h+".example.com"))
+		r, resp := request(t, s, agent, "alpha", "t-"+h, domainReq(h+".example.com"))
 		if resp.Error != "" {
 			t.Fatal(resp.Error)
 		}
@@ -381,5 +398,68 @@ func TestSandboxApproverGroupConfig(t *testing.T) {
 	c.SandboxApproverGroup = "bad group!"
 	if err := c.Validate(); err == nil {
 		t.Fatal("bad group name accepted")
+	}
+}
+
+func TestSandboxRequestSlugIsOneSegment(t *testing.T) {
+	for _, slug := range []string{"../..", "..", ".", "a/b", "/etc", ".hidden", "a b", ""} {
+		s := startServer(t, testConfig(t))
+		r, resp := request(t, s, agent, "alpha", slug, domainReq("h.example.com"))
+		if resp.Error != "" || r.Requester != "" {
+			t.Errorf("slug %q kept as %q (%s)", slug, r.Requester, resp.Error)
+		}
+	}
+	s := startServer(t, testConfig(t))
+	if r, _ := request(t, s, agent, "alpha", "wt-task_1.2", domainReq("ok.example.com")); r.Requester != "wt-task_1.2" {
+		t.Fatalf("plain slug dropped: %+v", r)
+	}
+}
+
+func TestSandboxDuplicateRequesterIsTold(t *testing.T) {
+	s := startServer(t, testConfig(t))
+	first, _ := request(t, s, agent, "alpha", "task-1", domainReq("pkg.example.com"))
+	second, resp := request(t, s, agent, "alpha", "task-2", domainReq("pkg.example.com"))
+	if resp.Error != "" || second.ID != first.ID || len(second.AlsoRequesters) != 1 || second.AlsoRequesters[0] != "task-2" {
+		t.Fatalf("second: %+v %+v", second, resp)
+	}
+	request(t, s, agent, "alpha", "task-2", domainReq("pkg.example.com"))
+	f, _ := s.loadRequests()
+	if got := f.find(first.ID); got.Requester != "task-1" || len(got.AlsoRequesters) != 1 {
+		t.Fatalf("stored = %+v", got)
+	}
+}
+
+func TestSandboxPendingRequestsExpire(t *testing.T) {
+	s := startServer(t, testConfig(t))
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	s.Now = func() time.Time { return now }
+	r, _ := request(t, s, agent, "alpha", "t1", domainReq("pkg.example.com"))
+	s.Now = func() time.Time { return now.Add(pendingMaxAge + time.Hour) }
+	if resp := approve(t, s, approver, SandboxOpData{ID: r.ID}); !strings.Contains(resp.Error, "already expired") {
+		t.Fatalf("approve of a stale request: %+v", resp)
+	}
+	if _, err := os.Stat(s.policyPath()); !os.IsNotExist(err) {
+		t.Fatal("expired request wrote the policy")
+	}
+	if _, resp := request(t, s, agent, "alpha", "t1", domainReq("pkg.example.com")); resp.Error != "" {
+		t.Fatalf("re-request after expiry: %s", resp.Error)
+	}
+}
+
+func TestSandboxRequestsListScope(t *testing.T) {
+	s := startServer(t, testConfig(t))
+	request(t, s, agent, "alpha", "t1", domainReq("a.example.com"))
+	request(t, s, agent, "beta", "t1", domainReq("b.example.com"))
+	if resp, _ := s.dispatch(agent, Request{Op: OpSandboxRequests}, nil); !strings.Contains(resp.Error, "name a project") {
+		t.Fatalf("agent list of every project: %+v", resp)
+	}
+	resp, _ := s.dispatch(agent, Request{Op: OpSandboxRequests, Project: "alpha"}, nil)
+	var got []SandboxRequest
+	if err := json.Unmarshal(resp.Data, &got); err != nil || len(got) != 1 || got[0].Project != "alpha" {
+		t.Fatalf("alpha list = %s %v", resp.Data, err)
+	}
+	resp, _ = s.dispatch(approver, Request{Op: OpSandboxRequests}, nil)
+	if err := json.Unmarshal(resp.Data, &got); err != nil || len(got) != 2 {
+		t.Fatalf("approver list = %s %v", resp.Data, err)
 	}
 }

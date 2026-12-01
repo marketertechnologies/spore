@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -21,6 +22,8 @@ const (
 	StatusPending  = "pending"
 	StatusApproved = "approved"
 	StatusDenied   = "denied"
+	// StatusExpired is a request nobody decided within pendingMaxAge.
+	StatusExpired = "expired"
 )
 
 const (
@@ -28,6 +31,9 @@ const (
 	requestsVersion    = 1
 	maxReasonLen       = 500
 	maxPendingPerProj  = 20
+	maxPendingPerAgent = 5
+	pendingMaxAge      = 7 * 24 * time.Hour
+	maxAlsoRequesters  = 10
 	decidedRetention   = 14 * 24 * time.Hour
 	maxStoredRequests  = 500
 	maxDecisionReasons = 300
@@ -38,15 +44,18 @@ const (
 // uid, so it is a label, not proof); RequestedBy is the peer the
 // broker saw.
 type SandboxRequest struct {
-	ID          string    `json:"id"`
-	Project     string    `json:"project"`
-	Kind        string    `json:"kind"`
-	Value       string    `json:"value,omitempty"`
-	Reason      string    `json:"reason"`
-	Requester   string    `json:"requester,omitempty"`
-	Session     string    `json:"session,omitempty"`
-	RequestedBy string    `json:"requested_by"`
-	RequestedAt time.Time `json:"requested_at"`
+	ID        string `json:"id"`
+	Project   string `json:"project"`
+	Kind      string `json:"kind"`
+	Value     string `json:"value,omitempty"`
+	Reason    string `json:"reason"`
+	Requester string `json:"requester,omitempty"`
+	// AlsoRequesters asked for the same change while it was pending;
+	// they are told the decision too.
+	AlsoRequesters []string  `json:"also_requesters,omitempty"`
+	Session        string    `json:"session,omitempty"`
+	RequestedBy    string    `json:"requested_by"`
+	RequestedAt    time.Time `json:"requested_at"`
 
 	Status         string     `json:"status"`
 	DecidedBy      string     `json:"decided_by,omitempty"`
@@ -102,6 +111,12 @@ func (s *Server) loadRequests() (*requestFile, error) {
 	}
 	if f.Version != requestsVersion {
 		return nil, fmt.Errorf("%s: version %d, want %d", s.requestsPath(), f.Version, requestsVersion)
+	}
+	now := s.now().UTC()
+	for i := range f.Requests {
+		if r := &f.Requests[i]; r.Status == StatusPending && now.Sub(r.RequestedAt) > pendingMaxAge {
+			r.Status, r.DecidedBy, r.DecidedAt = StatusExpired, "broker", &now
+		}
 	}
 	return &f, nil
 }
@@ -169,12 +184,24 @@ func newRequestID(f *requestFile) string {
 	}
 }
 
-var labelOK = regexp.MustCompile(`^[A-Za-z0-9._/:@-]{1,80}$`)
+var (
+	labelOK = regexp.MustCompile(`^[A-Za-z0-9._/:@-]{1,80}$`)
+	slugOK  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$`)
+)
 
-// cleanLabel keeps a caller-supplied slug or session name only when it
-// is plain: it is shown to the operator and written into inbox notices.
+// cleanLabel keeps a caller-supplied session name only when it is
+// plain: it is shown to the operator and written into notices.
 func cleanLabel(v string) string {
 	if labelOK.MatchString(v) {
+		return v
+	}
+	return ""
+}
+
+// cleanSlug keeps a caller-supplied task slug only when it is one
+// plain path segment: the fleet tick uses it to find the task's inbox.
+func cleanSlug(v string) string {
+	if slugOK.MatchString(v) {
 		return v
 	}
 	return ""
@@ -240,22 +267,42 @@ func (s *Server) sandboxRequest(c Caller, req Request) Response {
 	if err != nil {
 		return Response{Error: "sandbox-request: " + err.Error()}
 	}
-	pending := 0
-	for _, r := range f.Requests {
+	slug := cleanSlug(req.Task)
+	asker := slug
+	if asker == "" {
+		asker = c.Name
+	}
+	pending, mine := 0, 0
+	for i := range f.Requests {
+		r := &f.Requests[i]
 		if r.Status != StatusPending || r.Project != req.Project {
 			continue
 		}
 		if r.Kind == d.Kind && r.Value == d.Value {
-			return requestReply(r, fmt.Sprintf("%s: already pending\n", r.ID))
+			if slug != "" && slug != r.Requester && !slices.Contains(r.AlsoRequesters, slug) && len(r.AlsoRequesters) < maxAlsoRequesters {
+				r.AlsoRequesters = append(r.AlsoRequesters, slug)
+				done := *r
+				if err := s.saveRequests(f); err != nil {
+					return Response{Error: "sandbox-request: " + err.Error()}
+				}
+				return requestReply(done, fmt.Sprintf("%s: already pending; you are told the decision too\n", done.ID))
+			}
+			return requestReply(*r, fmt.Sprintf("%s: already pending\n", r.ID))
 		}
 		pending++
+		if r.Requester == asker || (r.Requester == "" && r.RequestedBy == asker) {
+			mine++
+		}
+	}
+	if mine >= maxPendingPerAgent {
+		return Response{Error: fmt.Sprintf("sandbox-request: %d of your requests are already pending for %s; wait for the operator to decide them", mine, req.Project)}
 	}
 	if pending >= maxPendingPerProj {
 		return Response{Error: fmt.Sprintf("sandbox-request: %d requests already pending for %s; wait for the operator to decide them", pending, req.Project)}
 	}
 	r := SandboxRequest{
 		ID: newRequestID(f), Project: req.Project, Kind: d.Kind, Value: d.Value, Reason: reason,
-		Requester: cleanLabel(req.Task), Session: cleanLabel(d.Session),
+		Requester: slug, Session: cleanLabel(d.Session),
 		RequestedBy: c.Name, RequestedAt: s.now().UTC(), Status: StatusPending,
 	}
 	f.Requests = append(f.Requests, r)
@@ -266,8 +313,14 @@ func (s *Server) sandboxRequest(c Caller, req Request) Response {
 }
 
 // sandboxRequests lists the stored requests, oldest first, for
-// req.Project (every project when empty).
-func (s *Server) sandboxRequests(req Request) (Response, []byte) {
+// req.Project (every project when empty, for root, pilots and
+// approvers). The project of an agent's call is its own claim, so this
+// keeps an accidental read of other projects' requests out, not a
+// determined one.
+func (s *Server) sandboxRequests(c Caller, req Request) (Response, []byte) {
+	if req.Project == "" && !c.Approver && !c.Pilot {
+		return Response{Error: "sandbox-requests: name a project (only root, pilots and approvers list every project's requests)"}, nil
+	}
 	s.policyMu.Lock()
 	f, err := s.loadRequests()
 	s.policyMu.Unlock()
@@ -336,20 +389,24 @@ func (s *Server) sandboxApprove(c Caller, req Request) Response {
 		exp := now.Add(span)
 		ap.ExpiresAt = &exp
 	}
-	if err := pol.Apply(r.Project, r.Kind, r.Value, ap, s.agentHome, now); err != nil {
+	held, err := pol.Apply(r.Project, r.Kind, r.Value, ap, s.agentHome, now)
+	if err != nil {
 		return Response{Error: "sandbox-approve: " + err.Error()}
 	}
 	if err := sandbox.WritePolicy(s.policyPath(), pol); err != nil {
 		return Response{Error: "sandbox-approve: " + err.Error()}
 	}
-	r.Status, r.DecidedBy, r.DecidedAt, r.ExpiresAt = StatusApproved, c.Name, &now, ap.ExpiresAt
+	r.Status, r.DecidedBy, r.DecidedAt, r.ExpiresAt = StatusApproved, c.Name, &now, held.ExpiresAt
 	done := *r
 	if err := s.saveRequests(f); err != nil {
 		return Response{Error: fmt.Sprintf("sandbox-approve: policy updated but the request file did not save (%v); approving %s again is safe", err, done.ID)}
 	}
 	until := "until removed"
-	if ap.ExpiresAt != nil {
-		until = "until " + ap.ExpiresAt.Format(time.RFC3339)
+	if held.ExpiresAt != nil {
+		until = "until " + held.ExpiresAt.Format(time.RFC3339)
+	}
+	if !held.ApprovedAt.Equal(now) {
+		until += " (an existing approval that lasts longer was kept)"
 	}
 	return requestReply(done, fmt.Sprintf("%s: approved %s for %s, %s; the next pane launch picks it up\n", done.ID, done.Describe(), done.Project, until))
 }

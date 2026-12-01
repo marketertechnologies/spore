@@ -36,7 +36,7 @@ func noticeSandboxRequests(projectRoot string, now time.Time) {
 	for _, r := range reqs {
 		live[r.ID] = true
 		n := hooks.SandboxNotice{
-			ID: r.ID, Project: r.Project, Change: r.Describe(), Reason: r.Reason, Requester: r.Requester,
+			ID: r.ID, Project: r.Project, Change: r.Describe(), Reason: r.Reason, Requester: r.Requester, Also: r.AlsoRequesters,
 			Status: r.Status, DecidedBy: r.DecidedBy, DecisionReason: r.DecisionReason,
 		}
 		if r.ExpiresAt != nil {

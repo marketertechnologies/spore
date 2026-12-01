@@ -1,12 +1,14 @@
 package hooks
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/versality/spore/internal/events"
 	"github.com/versality/spore/internal/task"
@@ -111,5 +113,84 @@ func TestNoticeSandboxDecisionTellsRequesterAndCoordinator(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(state, "gone-task")); err == nil {
 		t.Fatal("a finished task's inbox was created")
+	}
+}
+
+func TestTellTaskIfLiveRefusesPathSlugs(t *testing.T) {
+	setupAlerts(t, "proj")
+	root := sandboxProject(t)
+	state, _ := task.StateDirForProject(root)
+	if err := os.MkdirAll(filepath.Join(state, "inbox"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, slug := range []string{"..", ".", "../..", "a/b", `a\b`, ""} {
+		if err := tellTaskIfLive(root, slug, "x"); err != nil {
+			t.Fatalf("%q: %v", slug, err)
+		}
+	}
+	var stray []string
+	_ = filepath.WalkDir(filepath.Dir(state), func(p string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && strings.HasSuffix(p, ".json") {
+			stray = append(stray, p)
+		}
+		return nil
+	})
+	if len(stray) != 0 {
+		t.Fatalf("messages written for path-like slugs: %v", stray)
+	}
+}
+
+func TestClipKeepsRunesWhole(t *testing.T) {
+	got := clip(strings.Repeat("å", 10), 5)
+	if !utf8.ValidString(got) || !strings.HasSuffix(got, "...") {
+		t.Fatalf("clip = %q", got)
+	}
+	if got := clip("short", 10); got != "short" {
+		t.Fatalf("clip short = %q", got)
+	}
+}
+
+func TestNoticeSandboxRequestRetriesAfterAFailedSend(t *testing.T) {
+	env := setupAlerts(t, "proj")
+	root := sandboxProject(t)
+	n := SandboxNotice{ID: "sr-1", Project: "proj", Change: "allow-domain pkg.example.com", Reason: "r", Requester: "task-1", Status: "pending"}
+	displayToOperator = func(string) error { return errors.New("tmux down") }
+	if err := NoticeSandboxRequest(root, n); err == nil {
+		t.Fatal("failed send reported no error")
+	}
+	if k := eventKinds(t, "proj"); len(k) != 0 {
+		t.Fatalf("event recorded for an unsent notice: %q", k)
+	}
+	displayToOperator = func(msg string) error { *env.shown = append(*env.shown, msg); return nil }
+	if err := NoticeSandboxRequest(root, n); err != nil || len(*env.shown) != 1 {
+		t.Fatalf("retry: %v %q", err, *env.shown)
+	}
+}
+
+func TestNoticeSandboxDecisionTellsEveryRequester(t *testing.T) {
+	env := setupAlerts(t, "proj")
+	root := sandboxProject(t)
+	state, _ := task.StateDirForProject(root)
+	for _, slug := range []string{"task-1", "task-2"} {
+		if err := os.MkdirAll(filepath.Join(state, slug), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n := SandboxNotice{ID: "sr-1", Project: "proj", Change: "allow-domain x.example.com", Requester: "task-1", Also: []string{"task-2"}, Status: "expired", DecidedBy: "broker"}
+	if err := NoticeSandboxDecision(root, n); err != nil {
+		t.Fatal(err)
+	}
+	for _, slug := range []string{"task-1", "task-2"} {
+		inbox, _ := task.InboxDirForProject(root, slug)
+		msgs := pendingJSON(t, inbox)
+		if len(msgs) != 1 {
+			t.Fatalf("%s inbox has %d messages", slug, len(msgs))
+		}
+		if b, _ := os.ReadFile(msgs[0]); !strings.Contains(string(b), "expired undecided") {
+			t.Fatalf("%s message = %s", slug, b)
+		}
+	}
+	if got := coordinatorNotices(t, env.coordState, "proj"); len(got) != 1 {
+		t.Fatalf("coordinator notices = %q", got)
 	}
 }
