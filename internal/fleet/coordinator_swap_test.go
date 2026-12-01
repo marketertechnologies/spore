@@ -3,6 +3,7 @@ package fleet
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -79,6 +80,7 @@ func newSwapFixture(t *testing.T, toml, sessionEnvExtra string) *swapFixture {
 	// has neither of these, a worker shell has the worker launcher.
 	t.Setenv(CoordinatorAgentEnv, "/caller/agent")
 	t.Setenv("SPORE_AGENT_BINARY", "/caller/spore-worker-brief")
+	t.Setenv(HostLauncherEnv, "")
 	prevTmux, prevSleep, prevNow, prevLauncher := swapTmux, swapSleep, swapNow, swapHostLauncher
 	swapHostLauncher = filepath.Join(t.TempDir(), "absent-launcher")
 	swapTmux = f.tmux.run
@@ -161,8 +163,9 @@ func TestSwapCoordinatorToCodexClearsModel(t *testing.T) {
 	want := [][]string{
 		{"set-environment", "-t", exact, "SPORE_COORDINATOR_PROVIDER", "codex"},
 		{"set-environment", "-t", exact, "-r", "SPORE_COORDINATOR_MODEL"},
+		{"set-environment", "-t", exact, "-r", "SPORE_COORDINATOR_EFFORT"},
 		{"respawn-pane", "-k", "-t", "%7", "-c", f.root,
-			coordinatorShellCommand("/usr/local/bin/spore-coordinator-launch", "/r/role.md")},
+			mustLaunchCommand(t, f.root, "/usr/local/bin/spore-coordinator-launch", "/r/role.md")},
 	}
 	if got := f.tmux.mutations(); !reflect.DeepEqual(got, want) {
 		t.Errorf("tmux sequence:\n%q\nwant:\n%q", got, want)
@@ -239,15 +242,15 @@ func TestSwapCoordinatorWrapWaitsForStateMD(t *testing.T) {
 	if sleeps < 3+5 {
 		t.Errorf("swapped after %d polls; want the 10s settle after the write", sleeps)
 	}
-	entries, err := os.ReadDir(f.inbox)
+	entries, err := filepath.Glob(filepath.Join(f.inbox, "*.json"))
 	if err != nil || len(entries) != 1 {
-		t.Fatalf("inbox entries = %v, err %v", entries, err)
+		t.Fatalf("inbox messages = %v, err %v", entries, err)
 	}
-	body, _ := os.ReadFile(filepath.Join(f.inbox, entries[0].Name()))
+	body, _ := os.ReadFile(entries[0])
 	if !strings.Contains(string(body), "codex coordinator") || !strings.Contains(string(body), "state.md") {
 		t.Errorf("wrap envelope = %s", body)
 	}
-	if len(f.tmux.mutations()) != 3 {
+	if len(f.tmux.mutations()) != 4 {
 		t.Errorf("tmux mutations = %q", f.tmux.mutations())
 	}
 }
@@ -276,7 +279,7 @@ func TestSwapCoordinatorWrapTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Wrapped || res.Config.Driver != "codex" || len(f.tmux.mutations()) != 3 {
+	if res.Wrapped || res.Config.Driver != "codex" || len(f.tmux.mutations()) != 4 {
 		t.Errorf("forced swap: res %+v, mutations %q", res, f.tmux.mutations())
 	}
 }
@@ -383,7 +386,7 @@ func TestSwapAgentPrecedence(t *testing.T) {
 				t.Fatal(err)
 			}
 			muts := f.tmux.mutations()
-			if got := muts[len(muts)-1][len(muts[len(muts)-1])-1]; got != coordinatorShellCommand(c.want, "/r/role.md") {
+			if got := muts[len(muts)-1][len(muts[len(muts)-1])-1]; got != mustLaunchCommand(t, f.root, c.want, "/r/role.md") {
 				t.Errorf("respawn command = %q, want agent %q", got, c.want)
 			}
 		})
@@ -396,6 +399,7 @@ func TestSwapCoordinatorRollsBackOnTmuxFailure(t *testing.T) {
 	restore := [][]string{
 		{"set-environment", "-t", exact, "SPORE_COORDINATOR_PROVIDER", "claude"},
 		{"set-environment", "-t", exact, "-r", "SPORE_COORDINATOR_MODEL"},
+		{"set-environment", "-t", exact, "-u", "SPORE_COORDINATOR_EFFORT"},
 	}
 	const prior = "# swapped earlier\n[coordinator]\ndriver = \"claude\"\n"
 	cases := []struct {
@@ -405,9 +409,9 @@ func TestSwapCoordinatorRollsBackOnTmuxFailure(t *testing.T) {
 		wantInErr string
 		wantMuts  int
 	}{
-		{"respawn fails", "respawn-pane", "", "driver override restored, pane untouched, session env restored", 5},
-		{"respawn fails over a prior override", "respawn-pane", prior, "driver override restored, pane untouched, session env restored", 5},
-		{"set-environment fails", "set-environment", "", "driver override and the pane untouched", 3},
+		{"respawn fails", "respawn-pane", "", "driver override restored, pane untouched, session env restored", 7},
+		{"respawn fails over a prior override", "respawn-pane", prior, "driver override restored, pane untouched, session env restored", 7},
+		{"set-environment fails", "set-environment", "", "driver override and the pane untouched", 4},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -441,8 +445,8 @@ func TestSwapCoordinatorRollsBackOnTmuxFailure(t *testing.T) {
 			if len(muts) != c.wantMuts {
 				t.Fatalf("mutations = %q", muts)
 			}
-			if !reflect.DeepEqual(muts[len(muts)-2:], restore) {
-				t.Errorf("restore commands = %q, want %q", muts[len(muts)-2:], restore)
+			if !reflect.DeepEqual(muts[len(muts)-3:], restore) {
+				t.Errorf("restore commands = %q, want %q", muts[len(muts)-3:], restore)
 			}
 		})
 	}
@@ -459,5 +463,73 @@ func TestSwapCoordinatorLeavesProjectTreeAlone(t *testing.T) {
 	}
 	if got, want := f.readOverride(t), "[coordinator]\ndriver = \"codex\"\nmodel = \"gpt-5.5\"\n"; got != want {
 		t.Errorf("driver override = %q, want %q", got, want)
+	}
+}
+
+func TestSwapHostLauncherEnvOverride(t *testing.T) {
+	newSwapFixture(t, "", "")
+	swapHostLauncher = filepath.Join(t.TempDir(), "spore-coordinator-launch")
+	if err := os.WriteFile(swapHostLauncher, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(HostLauncherEnv, filepath.Join(t.TempDir(), "absent"))
+	if got, err := swapAgent(nil, nil, "codex"); err != nil || got != "codex" {
+		t.Errorf("absent override: got %q %v, want the driver binary, not %s", got, err, swapHostLauncher)
+	}
+	custom := filepath.Join(t.TempDir(), "launch")
+	if err := os.WriteFile(custom, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(HostLauncherEnv, custom)
+	if got, err := swapAgent(nil, nil, "codex"); err != nil || got != custom {
+		t.Errorf("override: got %q %v, want %s", got, err, custom)
+	}
+}
+
+// The swap respawns inside the existing session; its command must
+// take the sandbox settings `spore sandbox pane-settings` renders over
+// the session's stale value, and keep the stale value only when spore
+// cannot render.
+func TestSwapRespawnRefreshesSandbox(t *testing.T) {
+	const stale = `{"stale":true}`
+	cases := []struct {
+		name, spore string
+		want        string
+	}{
+		{"rendered", "#!/bin/sh\necho '{\"fresh\":true}'\n", "--settings\n{\"fresh\":true}\n"},
+		{"opted out", "#!/bin/sh\nexit 0\n", ""},
+		{"spore cannot render", "#!/bin/sh\nexit 2\n", "--settings\n" + stale + "\n"},
+		{"no spore", "", "--settings\n" + stale + "\n"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			bin := t.TempDir()
+			out := filepath.Join(t.TempDir(), "args")
+			stub := "#!/bin/sh\nshift\nfor a; do printf '%s\\n' \"$a\"; done > " + out + "\n"
+			if err := os.WriteFile(filepath.Join(bin, "claude"), []byte(stub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if c.spore != "" {
+				if err := os.WriteFile(filepath.Join(bin, "spore"), []byte(c.spore), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			argv, err := respawnCommand("%1", t.TempDir(), filepath.Join(bin, "claude"), "/no/role.md", CoordinatorConfig{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("/bin/sh", "-c", argv[len(argv)-1])
+			cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "SPORE_SANDBOX_SETTINGS=" + stale}
+			if b, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("respawn command: %v: %s", err, b)
+			}
+			got, err := os.ReadFile(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != c.want {
+				t.Errorf("claude args after --dangerously-skip-permissions = %q, want %q", got, c.want)
+			}
+		})
 	}
 }

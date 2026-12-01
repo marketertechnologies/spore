@@ -5,11 +5,12 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
+	"github.com/versality/spore/internal/callbudget"
 	"github.com/versality/spore/internal/hooks"
 	"github.com/versality/spore/internal/task"
 )
@@ -37,7 +38,9 @@ import (
 //   - When the snapshot is PhaseDone, writes a synthesized summary at
 //     .spore/<slug>/summary.md (idempotent: skip if file already
 //     exists).
-//   - When the snapshot is PhaseEscalated, leaves panes alive.
+//   - When the snapshot is PhaseEscalated, leaves panes alive and,
+//     until the engineer answers the final verdict, wakes it once for
+//     a fix pass at the high/medium comments. No reviewer is woken.
 //   - Bounces any role file that fails validation back to its author
 //     (see bounceInvalidRoleFiles). Runs after the spawn pass so the
 //     owning pane is up to receive the wake.
@@ -50,15 +53,32 @@ import (
 // Returns the snapshot observed after side effects.
 func DriveRoleLoop(projectRoot, tasksDir, slug string) (Snapshot, error) {
 	// Checked before anything touches .spore/<slug>/, so a refused
-	// drive on a generic task leaves no role state behind.
-	if err := task.RequireRoleLoop(tasksDir, slug); err != nil {
+	// drive on a generic or non-active task leaves no role state behind.
+	if err := task.RequireActiveRoleLoop(tasksDir, slug); err != nil {
 		return Snapshot{}, fmt.Errorf("drive %s: %w", slug, err)
 	}
+	unlock, err := lockRoleDrive(projectRoot, slug)
+	if errors.Is(err, errLockHeld) {
+		// A drive, reopen or force-approve holds the slug: report only.
+		snap, err := DeriveSnapshot(projectRoot, slug)
+		snap.DriveSkipped = err == nil
+		return snap, err
+	}
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("drive %s: %w", slug, err)
+	}
+	defer unlock()
 	if err := task.CacheSpecFromTaskFile(projectRoot, tasksDir, slug); err != nil {
 		return Snapshot{}, fmt.Errorf("drive %s: cache spec: %w", slug, err)
 	}
 	if err := task.EnsureLegacyMarker(projectRoot, slug); err != nil {
 		return Snapshot{}, fmt.Errorf("drive %s: legacy marker: %w", slug, err)
+	}
+	if err := task.EnsureOrderExemptMarker(projectRoot, slug); err != nil {
+		return Snapshot{}, fmt.Errorf("drive %s: order-exempt marker: %w", slug, err)
+	}
+	if err := task.EnsureGradeExemptMarker(projectRoot, slug); err != nil {
+		return Snapshot{}, fmt.Errorf("drive %s: grade-exempt marker: %w", slug, err)
 	}
 	// Own the worktree precondition explicitly. The role panes cwd
 	// into <projectRoot>/.worktrees/<slug>/; without this call the
@@ -71,6 +91,7 @@ func DriveRoleLoop(projectRoot, tasksDir, slug string) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("drive %s: snapshot: %w", slug, err)
 	}
+	recordRoleProgress(projectRoot, slug, snap)
 
 	prFlow := githubFlow(projectRoot)
 	engineer := EngineerSpec(projectRoot, slug)
@@ -98,6 +119,19 @@ func DriveRoleLoop(projectRoot, tasksDir, slug string) (Snapshot, error) {
 		}
 		reviewer := ReviewerSpec(projectRoot, slug, snap.CurrentReviewer)
 		reviewer.TasksDir = tasksDir
+		if snap.Check == task.CheckPending {
+			// A fresh reviewer starts reviewing on spawn, so round 0
+			// is not spawned at all; a live one is kept but not woken.
+			if snap.ReviewerRound >= 1 {
+				if err := ensureRolePane(reviewer, snap.ReviewerRound); err != nil {
+					return snap, fmt.Errorf("drive %s: ensure reviewer %s: %w", slug, snap.CurrentReviewer, err)
+				}
+			}
+			if err := wakeEngineerForCheck(projectRoot, slug, snap); err != nil {
+				return snap, fmt.Errorf("drive %s: wake engineer for check: %w", slug, err)
+			}
+			break
+		}
 		if err := ensureRolePane(reviewer, snap.ReviewerRound); err != nil {
 			return snap, fmt.Errorf("drive %s: ensure reviewer %s: %w", slug, snap.CurrentReviewer, err)
 		}
@@ -108,7 +142,7 @@ func DriveRoleLoop(projectRoot, tasksDir, slug string) (Snapshot, error) {
 		if err := writeSummary(projectRoot, slug); err != nil {
 			return snap, fmt.Errorf("drive %s: write summary: %w", slug, err)
 		}
-		if err := clearEscalationMarkers(projectRoot, slug); err != nil {
+		if err := clearEscalationMarkers(projectRoot, slug, ""); err != nil {
 			return snap, fmt.Errorf("drive %s: clear escalation markers: %w", slug, err)
 		}
 		created, err := writeReadyMarker(projectRoot, slug)
@@ -125,14 +159,24 @@ func DriveRoleLoop(projectRoot, tasksDir, slug string) (Snapshot, error) {
 		_, _ = ReapRole(ReviewerSpec(projectRoot, slug, task.ReviewerB))
 	case PhaseEscalated:
 		// Leave panes alive per spec: the operator inspects. Drop a
-		// marker so the waybar chip can surface the escalation.
+		// marker so the waybar chip can surface the escalation. The
+		// marker goes first: DeriveSnapshot reads it to account for
+		// the fix pass woken below.
 		created, err := writeEscalationMarker(projectRoot, slug, snap)
 		if err != nil {
 			return snap, fmt.Errorf("drive %s: write escalation marker: %w", slug, err)
 		}
 		if created {
-			notifyRoleLoop(projectRoot, fmt.Sprintf("%s: escalated (reviewer %s, round %d)",
+			notifyRoleLoop(projectRoot, fmt.Sprintf("%s: escalated (reviewer %s, round %d); engineer asked to address the high/medium comments once, operator intervention required",
 				slug, snap.CurrentReviewer, snap.ReviewerRound))
+		}
+		if snap.EscalationFixPending {
+			if err := ensureRolePane(engineer, snap.EngineerRound); err != nil {
+				return snap, fmt.Errorf("drive %s: ensure engineer: %w", slug, err)
+			}
+			if err := wakeEngineer(projectRoot, slug, snap); err != nil {
+				return snap, fmt.Errorf("drive %s: wake engineer: %w", slug, err)
+			}
 		}
 	}
 
@@ -159,8 +203,17 @@ func activeRole(projectRoot, slug string, snap Snapshot) (RoleSpawnSpec, int, st
 		return EngineerSpec(projectRoot, slug), snap.EngineerRound,
 			task.EngineerResponsePath(projectRoot, slug, snap.EngineerRound+1), true
 	case PhaseReviewA, PhaseReviewB:
+		if snap.Check == task.CheckPending {
+			return EngineerSpec(projectRoot, slug), snap.EngineerRound,
+				task.CheckPassPath(projectRoot, slug, snap.EngineerRound, snap.CheckSHA), true
+		}
 		return ReviewerSpec(projectRoot, slug, snap.CurrentReviewer), snap.ReviewerRound,
 			task.ReviewPath(projectRoot, slug, snap.CurrentReviewer, snap.ReviewerRound+1), true
+	case PhaseEscalated:
+		if snap.EscalationFixPending {
+			return EngineerSpec(projectRoot, slug), snap.EngineerRound,
+				task.EngineerResponsePath(projectRoot, slug, snap.EngineerRound+1), true
+		}
 	}
 	return RoleSpawnSpec{}, 0, "", false
 }
@@ -174,9 +227,23 @@ func wakeEngineer(projectRoot, slug string, snap Snapshot) error {
 		return nil
 	}
 	verdictPath := task.ReviewPath(projectRoot, slug, snap.CurrentReviewer, snap.ReviewerRound)
-	msg := fmt.Sprintf("Reviewer %s requested changes at round %d. Read %s and start the revision.",
-		snap.CurrentReviewer, snap.ReviewerRound, verdictPath)
-	_, err := wakeSession(EngineerSpec(projectRoot, slug), engineerWakeMarkerStem(snap), msg)
+	label, prefix := reviewerName(projectRoot, slug, snap.CurrentReviewer, snap.ReviewerRound)
+	who := fmt.Sprintf("%s (reviewer %s, comment IDs %s%d.N)", label, snap.CurrentReviewer, prefix, snap.ReviewerRound)
+	msg := fmt.Sprintf("%s requested changes at round %d. Read %s and start the revision; cite comments by ID in your response.",
+		who, snap.ReviewerRound, verdictPath)
+	if snap.Phase == PhaseEscalated {
+		// A fully ungraded (legacy) verdict has no grades to name.
+		what := "its comments"
+		if n := snap.LastCounts; n.HighMedium+n.Low+n.Question > 0 {
+			what = "its high and medium comments (lows are optional; answer any questions)"
+		}
+		msg = fmt.Sprintf("%s requested changes at round %d, the final round: the loop is escalated to the operator. "+
+			"Read %s and address %s in one fix pass, then write %s. "+
+			"No re-review follows; the operator takes it from there.",
+			who, snap.ReviewerRound, verdictPath, what,
+			task.EngineerResponsePath(projectRoot, slug, snap.EngineerRound+1))
+	}
+	_, err := wakeRole(EngineerSpec(projectRoot, slug), engineerWakeMarkerStem(snap), msg)
 	return err
 }
 
@@ -185,15 +252,27 @@ func wakeEngineer(projectRoot, slug string, snap Snapshot) error {
 // already issued a verdict (ReviewerRound >= 1): the phase moving back
 // to review-* then means a fresh engineer response landed and the idle
 // pane must be told. Round 0 is a freshly spawned reviewer that starts
-// from its role body; no nudge needed.
+// from its role body; it is woken only to hear that the engineer gave
+// up on a failing check. The wake carries the check result when the
+// gate is configured.
 func wakeReviewer(projectRoot, slug string, snap Snapshot) error {
-	if snap.CurrentReviewer == "" || snap.ReviewerRound < 1 {
+	if snap.CurrentReviewer == "" {
 		return nil
 	}
+	spec := ReviewerSpec(projectRoot, slug, snap.CurrentReviewer)
+	note := checkNote(projectRoot, slug, snap)
+	if snap.ReviewerRound < 1 {
+		if snap.Check != task.CheckFailed {
+			return nil
+		}
+		stem := fmt.Sprintf("check-failed-reviewer-%s-%d", snap.CurrentReviewer, snap.EngineerRound)
+		_, err := wakeRole(spec, stem, strings.TrimSpace(note))
+		return err
+	}
 	respPath := task.EngineerResponsePath(projectRoot, slug, snap.EngineerRound)
-	msg := fmt.Sprintf("Engineer responded to your round %d verdict. Read %s and review round %d.",
-		snap.ReviewerRound, respPath, snap.ReviewerRound+1)
-	_, err := wakeSession(ReviewerSpec(projectRoot, slug, snap.CurrentReviewer), reviewerWakeMarkerStem(snap), msg)
+	msg := fmt.Sprintf("Engineer responded to your round %d verdict. Read %s and review round %d.%s",
+		snap.ReviewerRound, respPath, snap.ReviewerRound+1, note)
+	_, err := wakeRole(spec, reviewerWakeMarkerStem(snap), msg)
 	return err
 }
 
@@ -285,7 +364,9 @@ const wakeSubmitSettle = 500 * time.Millisecond
 // is lost, so the caller must leave the marker unwritten and retry
 // next tick. After sending, a submission that cannot be verified
 // (message still pending, or the prompt vanished) retries Enter once
-// and then errors, again leaving the marker unwritten.
+// and then errors, again leaving the marker unwritten. The text goes
+// with -l so one naming a key is typed, not pressed; tmux still eats a
+// trailing ';' as a command separator, so free text must not end msg.
 func sendWakeVerified(session, msg string) (bool, error) {
 	pane, err := capturePane(session)
 	if err != nil {
@@ -296,12 +377,16 @@ func sendWakeVerified(session, msg string) (bool, error) {
 	if !hasInputPrompt(pane) {
 		return false, nil
 	}
-	if err := exec.Command("tmux", "send-keys", "-t", session, msg).Run(); err != nil {
+	echoed := echoCount(pane, msg)
+	if err := callbudget.Command("tmux", "send-keys", "-t", session, "-l", "--", msg).Run(); err != nil {
 		return false, fmt.Errorf("tmux send-keys text: %w", err)
 	}
 	time.Sleep(wakePasteSettle)
 	for range 2 {
-		if err := exec.Command("tmux", "send-keys", "-t", session, "Enter").Run(); err != nil {
+		if pane, err := capturePane(session); err == nil && menuBlocksEnter(pane, msg) {
+			return false, fmt.Errorf("a selection menu opened in %s before enter; not pressing it", session)
+		}
+		if err := callbudget.Command("tmux", "send-keys", "-t", session, "Enter").Run(); err != nil {
 			return false, fmt.Errorf("tmux send-keys enter: %w", err)
 		}
 		time.Sleep(wakeSubmitSettle)
@@ -309,7 +394,7 @@ func sendWakeVerified(session, msg string) (bool, error) {
 		if err != nil {
 			return false, fmt.Errorf("tmux capture-pane: %w", err)
 		}
-		if wakeSubmitted(pane, msg) {
+		if wakeSubmitted(pane, msg) || wakeLandedBeforeMenu(pane, msg, echoed) {
 			return true, nil
 		}
 	}
@@ -317,7 +402,7 @@ func sendWakeVerified(session, msg string) (bool, error) {
 }
 
 func capturePane(session string) (string, error) {
-	out, err := exec.Command("tmux", "capture-pane", "-p", "-t", session).Output()
+	out, err := callbudget.Command("tmux", "capture-pane", "-p", "-t", session).Output()
 	return string(out), err
 }
 
@@ -335,14 +420,60 @@ func wakeSubmitted(pane, msg string) bool {
 	if !ok {
 		return false
 	}
-	frag := alnumOnly(msg)
-	if len(frag) > wakePendingFragLen {
-		frag = frag[:wakePendingFragLen]
-	}
+	frag := wakeFrag(msg)
 	if frag == "" {
 		return true
 	}
 	return !strings.Contains(alnumOnly(region), frag)
+}
+
+func wakeFrag(msg string) string {
+	frag := alnumOnly(msg)
+	if len(frag) > wakePendingFragLen {
+		frag = frag[:wakePendingFragLen]
+	}
+	return frag
+}
+
+// pastedPending reports whether the last prompt line's region holds
+// msg, whatever it looks like: a pasted numbered list ("1. rebase")
+// reads as a menu option to isMenuOption.
+func pastedPending(pane, msg string) bool {
+	lines := strings.Split(pane, "\n")
+	prompt := lastPromptLine(lines)
+	frag := wakeFrag(msg)
+	return prompt != -1 && frag != "" && strings.Contains(alnumOnly(inputRegionAt(lines, prompt)), frag)
+}
+
+// menuBlocksEnter reports whether a selection menu, not the pasted
+// msg, is on screen: Enter there would confirm an option.
+func menuBlocksEnter(pane, msg string) bool {
+	return menuOnScreen(pane) && !pastedPending(pane, msg)
+}
+
+// wakeLandedBeforeMenu reports a wake submitted by Enter that a menu
+// then replaced (the limit menu after a fast 429, a permission
+// prompt): msg left the box and the transcript above the menu echoes
+// it more often than the before count taken ahead of the paste, so an
+// echo of an earlier identical wake does not count. Enter went to the
+// input box, since menuBlocksEnter was false just before it.
+func wakeLandedBeforeMenu(pane, msg string, before int) bool {
+	return menuBlocksEnter(pane, msg) && echoCount(pane, msg) > before
+}
+
+// echoCount counts msg's fragment in the transcript above the last
+// prompt line.
+func echoCount(pane, msg string) int {
+	frag := wakeFrag(msg)
+	if frag == "" {
+		return 0
+	}
+	lines := strings.Split(pane, "\n")
+	prompt := lastPromptLine(lines)
+	if prompt == -1 {
+		prompt = len(lines)
+	}
+	return strings.Count(alnumOnly(strings.Join(lines[:prompt], "\n")), frag)
 }
 
 // wakePendingFragLen bounds the message fragment matched against the
@@ -356,9 +487,8 @@ const wakePendingFragLen = 24
 const inputPromptRune = '❯'
 
 // hasInputPrompt reports whether the capture contains a TUI input
-// line. Known limitation: selection dialogs (trust prompt,
-// AskUserQuestion) also render U+276F lines, so a wake fired at a
-// dialog still types into it.
+// line. A selection menu (trust prompt, AskUserQuestion, the usage
+// limit menu) is not one: Enter there confirms an option.
 func hasInputPrompt(pane string) bool {
 	_, ok := lastInputRegion(pane)
 	return ok
@@ -369,18 +499,20 @@ func hasInputPrompt(pane string) bool {
 // character, plus any following lines up to the next full-width rule
 // line or end of capture. Taking the last prompt line matters because
 // submitted messages are echoed into the transcript above with the
-// same glyph. Returns ok=false when no prompt line is present.
+// same glyph. Returns ok=false when no prompt line is present, or
+// when that line is a selection menu's highlighted option: the menu
+// replaces the input box, and the echoed prompts above it are
+// transcript.
 func lastInputRegion(pane string) (string, bool) {
 	lines := strings.Split(pane, "\n")
-	prompt := -1
-	for i, l := range lines {
-		if strings.HasPrefix(strings.TrimSpace(l), string(inputPromptRune)) {
-			prompt = i
-		}
-	}
-	if prompt == -1 {
+	prompt := lastPromptLine(lines)
+	if prompt == -1 || isMenuOption(lines, prompt) {
 		return "", false
 	}
+	return inputRegionAt(lines, prompt), true
+}
+
+func inputRegionAt(lines []string, prompt int) string {
 	var b strings.Builder
 	b.WriteString(lines[prompt])
 	b.WriteString("\n")
@@ -391,7 +523,118 @@ func lastInputRegion(pane string) (string, bool) {
 		b.WriteString(l)
 		b.WriteString("\n")
 	}
-	return b.String(), true
+	return b.String()
+}
+
+func lastPromptLine(lines []string) int {
+	prompt := -1
+	for i, l := range lines {
+		if strings.HasPrefix(strings.TrimSpace(l), string(inputPromptRune)) {
+			prompt = i
+		}
+	}
+	return prompt
+}
+
+// menuOptionRe matches a numbered selection option ("1. Yes", "2) No").
+var menuOptionRe = regexp.MustCompile(`^\d{1,2}[.)]\s+\S`)
+
+// isMenuOption reports whether prompt line i is a selection menu's
+// highlighted option: its text is numbered, or a neighbouring line is
+// a numbered option. Text typed into the input box that starts with
+// "1. " reads as a menu too: sendWakeVerified tells its own pasted
+// text apart (pastedPending), other wakes wait until the box is empty.
+func isMenuOption(lines []string, i int) bool {
+	rest := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(lines[i]), string(inputPromptRune)))
+	if menuOptionRe.MatchString(rest) {
+		return true
+	}
+	for _, j := range []int{i - 1, i + 1} {
+		if j >= 0 && j < len(lines) && menuOptionRe.MatchString(strings.TrimSpace(lines[j])) {
+			return true
+		}
+	}
+	return false
+}
+
+func menuOnScreen(pane string) bool {
+	lines := strings.Split(pane, "\n")
+	prompt := lastPromptLine(lines)
+	return prompt != -1 && isMenuOption(lines, prompt)
+}
+
+// limitMenuWindow bounds the search, in lines above the highlighted
+// option, for the menu block's start (its framing rule or its header)
+// and for the banner above the block.
+const limitMenuWindow = 15
+
+// limitMenuHeader is the question Claude Code's usage-limit menu asks.
+const limitMenuHeader = "what do you want to do"
+
+// limitMenuShowing reports whether the capture ends on Claude Code's
+// usage-limit menu: a selection menu whose block asks "What do you
+// want to do?" and either names the limit in an option ("Stop and wait
+// for limit to reset") or sits right under the limit banner. The block
+// starts after the rule line framing it or, when that block does not
+// match (no rule drawn, or the nearest rule belongs to the transcript),
+// at the header line. Only the block and the few lines above it count,
+// so a question dialog that merely mentions a limit, or a transcript
+// that does, is not taken for it.
+func limitMenuShowing(pane string) bool {
+	lines := strings.Split(pane, "\n")
+	prompt := lastPromptLine(lines)
+	if prompt == -1 || !isMenuOption(lines, prompt) {
+		return false
+	}
+	end := len(lines)
+	for i := prompt + 1; i < len(lines); i++ {
+		if isRuleLine(lines[i]) {
+			end = i
+			break
+		}
+	}
+	floor := max(prompt-limitMenuWindow, 0)
+	for i := prompt - 1; i >= floor; i-- {
+		if isRuleLine(lines[i]) {
+			if limitBlock(lines, i+1, end, max(i-limitMenuWindow, 0)) {
+				return true
+			}
+			break
+		}
+	}
+	// No rule, or a rule higher up in the transcript (the block then
+	// swallows the banner): try the block from the header line.
+	for i := prompt - 1; i >= floor; i-- {
+		if strings.Contains(strings.ToLower(lines[i]), limitMenuHeader) {
+			return limitBlock(lines, i, end, floor)
+		}
+	}
+	return false
+}
+
+// limitBlock reports whether lines[start:end] is the limit menu block:
+// it asks limitMenuHeader and either has an option naming the limit or
+// sits under the limit banner (the three non-blank lines above start,
+// down to floor, mention a limit and a reset).
+func limitBlock(lines []string, start, end, floor int) bool {
+	block := strings.ToLower(strings.Join(lines[start:end], "\n"))
+	if !strings.Contains(block, limitMenuHeader) {
+		return false
+	}
+	for _, l := range lines[start:end] {
+		if menuOptionRe.MatchString(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(l), string(inputPromptRune)))) &&
+			strings.Contains(strings.ToLower(l), "limit") {
+			return true
+		}
+	}
+	var banner []string
+	for i := start - 1; i >= floor && len(banner) < 3; i-- {
+		if t := strings.TrimSpace(lines[i]); t != "" && !isRuleLine(t) {
+			banner = append(banner, strings.ToLower(t))
+		}
+	}
+	above := strings.Join(banner, "\n")
+	return strings.Contains(above, "limit") && strings.Contains(above, "reset")
 }
 
 // isRuleLine reports whether the line is a full-width horizontal rule:
@@ -483,184 +726,15 @@ func notifyRoleLoop(projectRoot, body string) {
 	}
 }
 
-// clearEscalationMarkers removes any `escalated-*` files under the
-// task's state dir. Called on PhaseDone so an operator force-approve
-// after an escalation clears the chip. A missing state dir is fine.
-func clearEscalationMarkers(projectRoot, slug string) error {
-	dir := filepath.Join(task.RoleTaskDir(projectRoot, slug), "state")
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	for _, e := range entries {
-		if !strings.HasPrefix(e.Name(), "escalated-") {
-			continue
-		}
-		if err := os.Remove(filepath.Join(dir, e.Name())); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-	}
-	return nil
-}
-
 // sessionCreated returns the `#{session_created}` stamp tmux assigns
 // the named session at spawn (a unix timestamp). Used by the engineer
 // wake marker to detect a respawn: a fresh pane gets a different
 // stamp, so the marker name changes and the next drive tick re-fires
 // the send-keys nudge.
 func sessionCreated(name string) (string, error) {
-	out, err := exec.Command("tmux", "display-message", "-p", "-t", name, "#{session_created}").Output()
+	out, err := callbudget.Command("tmux", "display-message", "-p", "-t", name, "#{session_created}").Output()
 	if err != nil {
 		return "", err
 	}
 	return strings.TrimSpace(string(out)), nil
-}
-
-// summaryFingerprintPrefix is the leading marker the synthesised
-// summary embeds (after the date line). Encodes the counts of inputs
-// the summary was built from, so a later drive tick can tell whether
-// the on-disk file is stale relative to the current artifact tree.
-const summaryFingerprintPrefix = "<!-- summary-fingerprint:"
-
-// writeSummary synthesises .spore/<slug>/summary.md from the on-disk
-// review threads. Idempotent across drive ticks with stable inputs,
-// but regenerates when the embedded fingerprint disagrees with the
-// current artifact counts: a leftover summary from a previous task
-// lifecycle (different engineer/reviewer round counts) cannot shadow
-// a fresh run, and a hand-edited summary that strips the fingerprint
-// is treated as stale (the marker fence is rebuilt).
-func writeSummary(projectRoot, slug string) error {
-	path := filepath.Join(task.RoleTaskDir(projectRoot, slug), "summary.md")
-	fp, err := computeSummaryFingerprint(projectRoot, slug)
-	if err != nil {
-		return err
-	}
-	if existing, err := os.ReadFile(path); err == nil {
-		if extractSummaryFingerprint(existing) == fp {
-			return nil
-		}
-	}
-	body, err := buildSummary(projectRoot, slug, fp)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, []byte(body), 0o644)
-}
-
-// computeSummaryFingerprint returns the artifact-count signature the
-// next writeSummary will compare against the file's embedded marker.
-// Shape: "engineer=<E> A=<NA> B=<NB>".
-func computeSummaryFingerprint(projectRoot, slug string) (string, error) {
-	eng, err := task.ListEngineerRounds(projectRoot, slug)
-	if err != nil {
-		return "", err
-	}
-	a, err := task.ListReviewRounds(projectRoot, slug, task.ReviewerA)
-	if err != nil {
-		return "", err
-	}
-	b, err := task.ListReviewRounds(projectRoot, slug, task.ReviewerB)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("engineer=%d A=%d B=%d", len(eng), len(a), len(b)), nil
-}
-
-// extractSummaryFingerprint reads the embedded marker out of an
-// existing summary.md body. Returns "" when the marker is missing or
-// malformed; the caller treats that as "regenerate".
-func extractSummaryFingerprint(body []byte) string {
-	for _, line := range strings.Split(string(body), "\n") {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, summaryFingerprintPrefix) {
-			continue
-		}
-		line = strings.TrimPrefix(line, summaryFingerprintPrefix)
-		line = strings.TrimSuffix(line, "-->")
-		return strings.TrimSpace(line)
-	}
-	return ""
-}
-
-func buildSummary(projectRoot, slug, fingerprint string) (string, error) {
-	var b strings.Builder
-	fmt.Fprintf(&b, "# %s: review summary\n\n", slug)
-	fmt.Fprintf(&b, "Generated %s\n\n", time.Now().UTC().Format(time.RFC3339))
-	fmt.Fprintf(&b, "%s %s -->\n\n", summaryFingerprintPrefix, fingerprint)
-
-	for _, instance := range []task.ReviewerInstance{task.ReviewerA, task.ReviewerB} {
-		rounds, err := task.ListReviewRounds(projectRoot, slug, instance)
-		if err != nil {
-			return "", err
-		}
-		fmt.Fprintf(&b, "## reviewer %s\n\n", instance)
-		if len(rounds) == 0 {
-			b.WriteString("No rounds recorded.\n\n")
-			continue
-		}
-		for _, r := range rounds {
-			rev, err := task.ReadReview(projectRoot, slug, instance, r)
-			if errors.Is(err, task.ErrInvalidRoleFile) {
-				continue
-			}
-			if err != nil {
-				return "", err
-			}
-			fmt.Fprintf(&b, "### round %d -> %s\n\n", r, rev.Verdict)
-			if rev.Summary != "" {
-				fmt.Fprintf(&b, "%s\n\n", rev.Summary)
-			}
-			if len(rev.Comments) > 0 {
-				for _, c := range rev.Comments {
-					fmt.Fprintf(&b, "- %s\n", c)
-				}
-				b.WriteString("\n")
-			}
-		}
-	}
-
-	engRounds, err := task.ListEngineerRounds(projectRoot, slug)
-	if err != nil {
-		return "", err
-	}
-	if len(engRounds) > 0 {
-		b.WriteString("## engineer responses\n\n")
-		for _, r := range engRounds {
-			resp, err := task.ReadEngineerResponse(projectRoot, slug, r)
-			if errors.Is(err, task.ErrInvalidRoleFile) {
-				continue
-			}
-			if err != nil {
-				return "", err
-			}
-			fmt.Fprintf(&b, "### round %d\n\n", r)
-			writeEngineerResponse(&b, resp)
-		}
-	}
-
-	return b.String(), nil
-}
-
-// writeEngineerResponse renders resp's lists and notes; shared by the
-// summary and the PR mirror's engineer comment.
-func writeEngineerResponse(b *strings.Builder, resp task.EngineerResponse) {
-	list := func(head string, items []string) {
-		if len(items) == 0 {
-			return
-		}
-		b.WriteString(head + ":\n")
-		for _, c := range items {
-			fmt.Fprintf(b, "- %s\n", c)
-		}
-		b.WriteString("\n")
-	}
-	list("Addressed", resp.Addressed)
-	list("Pushback", resp.Pushback)
-	if resp.Notes != "" {
-		fmt.Fprintf(b, "Notes: %s\n\n", resp.Notes)
-	}
-	list("Proposed follow-ups", resp.Followups)
 }
