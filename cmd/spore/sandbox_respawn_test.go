@@ -201,7 +201,7 @@ func TestSandboxPaneSettingsFailsClosed(t *testing.T) {
 	writeSporeToml(t, root, "[sandbox]\nallow_domains = [\"pkg.example.com\"]\n")
 	home := stateHome(t, root)
 	bin, _ := launchBin(t)
-	cmd := exec.Command(filepath.Join(bin, "spore"), "sandbox", "pane-settings", "--project", root)
+	cmd := exec.Command(filepath.Join(bin, "spore"), "sandbox", "pane-settings", "--coordinator", "--project", root)
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "SPORE_SECRETS_SOCKET=" + policyBroker(t, root, nil, `{"version":9}`)}
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
@@ -224,7 +224,7 @@ func TestSandboxSettingsRecheck(t *testing.T) {
 	home := stateHome(t, root)
 	bin, _ := launchBin(t)
 	pp := &sandbox.ProjectPolicy{AllowDomains: []sandbox.Extra{{Value: "*"}}, ExcludedCommands: []sandbox.Extra{{Value: "bash *"}}}
-	cmd := exec.Command(filepath.Join(bin, "spore"), "sandbox", "settings", "--project", root)
+	cmd := exec.Command(filepath.Join(bin, "spore"), "sandbox", "settings", "--coordinator", "--project", root)
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "SPORE_SECRETS_SOCKET=" + policyBroker(t, root, pp, "")}
 	out, err := cmd.Output()
 	if err != nil {

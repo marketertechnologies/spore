@@ -224,7 +224,10 @@ location regardless of cwd.
 
 ## Constraints
 
-- Do not read another worker's tmux pane. Files only.
+- Do not read another worker's tmux pane. Files only. Your pane cannot
+  reach the tmux server (the sandbox masks its socket); when the
+  token monitor tells you to wrap up, end the session with `spore fleet
+  exit`, never a `tmux` command.
 - Do not open or merge the PR. The operator does this after both
   reviewers approve.
 - Do not push to remotes unless the operator's instruction or the

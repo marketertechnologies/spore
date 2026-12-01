@@ -271,8 +271,8 @@ func TestCheckWrapFinishUnitEveryStop(t *testing.T) {
 		!strings.Contains(got.Message, "Finish the unit currently in flight") {
 		t.Errorf("wrap message must carry finish-unit semantics, got:\n%s", got.Message)
 	}
-	if !strings.Contains(got.Message, `tmux kill-session -t "$(tmux display-message -p '#S')"`) {
-		t.Errorf("wrap message must keep the kill-session command, got:\n%s", got.Message)
+	if !strings.Contains(got.Message, "Run: spore fleet exit") {
+		t.Errorf("wrap message must keep the self-kill command, got:\n%s", got.Message)
 	}
 	again := Check(cfg, HookPayload{SessionID: "s", TranscriptPath: transcriptFile})
 	if !again.ShouldFire || again.Level != "wrap" {
@@ -449,7 +449,7 @@ func TestCheckRolePaneWrapEngineer(t *testing.T) {
 		"wt/eng-slug",
 		"responses/engineer-round-N.json",
 		"respawns this phase's pane",
-		`tmux kill-session -t "$(tmux display-message -p '#S')"`,
+		"Run: spore fleet exit",
 		"tier=max",
 	} {
 		if !strings.Contains(got.Message, want) {

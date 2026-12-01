@@ -36,6 +36,7 @@ Usage:
   spore fleet stop [--project NAME]
   spore fleet status
   spore fleet nudge [--dry-run] [--force]
+  spore fleet exit
   spore fleet worker-agent [claude|codex | --clear]
 
 Subcommands:
@@ -88,6 +89,11 @@ Subcommands:
                   spore.toml; the project tree is never written). --clear
                   drops the overlay key. Project: $SPORE_PROJECT_ROOT,
                   else the cwd repo (a worktree resolves to its main repo).
+  exit            Kill the tmux session this command runs in (a worker or
+                  role pane's wrap-up step; the reconciler respawns it).
+                  Takes no arguments and refuses a coordinator session.
+                  The sandbox floor runs it outside the pane's sandbox,
+                  since the pane cannot reach the tmux socket.
 
 Flags (reconcile):
   --max-workers N   Override concurrency cap (worker sessions plus live
@@ -131,6 +137,8 @@ func runFleet(args []string) error {
 		return runFleetNudge(rest)
 	case "worker-agent":
 		return runFleetWorkerAgent(rest)
+	case "exit":
+		return runFleetExit(rest)
 	default:
 		return fmt.Errorf("unknown subcommand %q\n\n%s", sub, fleetUsage)
 	}
@@ -224,6 +232,18 @@ func runFleetDisable(args []string) error {
 	}
 	p, _ := fleet.FlagPath()
 	fmt.Printf("fleet: disabled (%s removed)\n", p)
+	return nil
+}
+
+func runFleetExit(args []string) error {
+	if len(args) != 0 {
+		return fmt.Errorf("usage: spore fleet exit")
+	}
+	name, err := fleet.ExitSelf()
+	if err != nil {
+		return fmt.Errorf("fleet exit: %w", err)
+	}
+	fmt.Printf("killed: %s\n", name)
 	return nil
 }
 

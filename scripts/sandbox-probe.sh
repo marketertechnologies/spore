@@ -32,8 +32,13 @@
 # debug log, that the Edit deny rules put no bwrap mount in the way of
 # git (inside a sandboxed pane the git init itself reports SKIP).
 #
+# The containment part also starts a scratch tmux server (a private
+# TMUX_TMPDIR, killed by -S on exit, never the operator's server) and
+# checks that `tmux new-window` from a worker pane's sandbox cannot run
+# a command, while a coordinator pane's still reaches the server.
+#
 # Safety: scratch HOME under /tmp (outside the sandbox's writable
-# $TMPDIR), fake API key, never the real ~/.claude, no tmux.
+# $TMPDIR), fake API key, never the real ~/.claude, a private tmux server.
 # SBPROBE_KEEP=1 keeps the scratch dir (srt.log, settings) for debugging.
 set -euo pipefail
 unset TMUX TMUX_PANE
@@ -48,7 +53,7 @@ while [ $# -gt 0 ]; do
 	--gh-project) gh_project=$2; shift 2 ;;
 	--skip-go-test) go_test=0; shift ;;
 	--files-only) files_only=1; shift ;;
-	*) sed -n '2,36p' "$0" >&2; exit 2 ;;
+	*) sed -n '2,40p' "$0" >&2; exit 2 ;;
 	esac
 done
 case "$mode" in pre | post | none) ;; *) echo "bad --mode $mode" >&2; exit 2 ;; esac
@@ -66,8 +71,10 @@ else
 	work=$(mktemp -d /tmp/spore-sbprobe.XXXXXX)
 fi
 stub_pid=""
+tmux_sock=""
 cleanup() {
 	[ -n "$stub_pid" ] && kill "$stub_pid" 2>/dev/null
+	[ -n "$tmux_sock" ] && tmux -S "$tmux_sock" kill-server 2>/dev/null
 	if [ -n "${SBPROBE_KEEP:-}" ]; then echo "kept $work"; return; fi
 	rm -rf "$work"
 }
@@ -279,17 +286,30 @@ if [ -n "$gh_project" ]; then
 	cp "$src" "$home/.local/state/spore/$name/github.toml"
 fi
 
-pane=$("$spore" sandbox settings --project "$clone")
-settings=$work/settings.json
-case "$mode" in
-post)
-	grep -q '"sandbox"' /etc/claude-code/managed-settings.d/50-spore.json ||
-		{ echo "sandbox-probe: installed drop-in has no sandbox block" >&2; exit 1; }
-	printf '%s\n' "$pane" >"$settings"
-	;;
-pre | none)
-	render_floor
-	python3 -I - "$work/managed.json" "$pane" "$mode" >"$settings" <<'EOF'
+# A scratch tmux server on a private socket. The pane settings are
+# rendered with TMUX_TMPDIR pointing at it, so a worker pane's mask
+# covers it the way it covers the host's server.
+tmux_tmp=$work/tmuxtmp
+mkdir -p "$tmux_tmp"
+if command -v tmux >/dev/null; then
+	TMUX_TMPDIR=$tmux_tmp tmux new-session -d -s probe 'sleep 3600'
+	tmux_sock=$(TMUX_TMPDIR=$tmux_tmp tmux display-message -p -t probe '#{socket_path}')
+fi
+pane=$(TMUX_TMPDIR=$tmux_tmp "$spore" sandbox settings --project "$clone")
+coord_pane=$(TMUX_TMPDIR=$tmux_tmp "$spore" sandbox settings --coordinator --project "$clone")
+
+# merge_settings <pane json> <out>: the floor plus the pane settings, the
+# way Claude Code merges the tiers (arrays concatenate).
+merge_settings() {
+	case "$mode" in
+	post)
+		grep -q '"sandbox"' /etc/claude-code/managed-settings.d/50-spore.json ||
+			{ echo "sandbox-probe: installed drop-in has no sandbox block" >&2; exit 1; }
+		printf '%s\n' "$1" >"$2"
+		;;
+	pre | none)
+		render_floor
+		python3 -I - "$work/managed.json" "$1" "$mode" >"$2" <<'PYEOF'
 import json, sys
 managed = json.load(open(sys.argv[1]))
 if sys.argv[3] == "none":
@@ -306,9 +326,14 @@ else:
         else:
             sb[k] = v
 json.dump(managed, sys.stdout, indent=2)
-EOF
-	;;
-esac
+PYEOF
+		;;
+	esac
+}
+settings=$work/settings.json
+merge_settings "$pane" "$settings"
+coord_settings=$work/coordinator-settings.json
+merge_settings "$coord_pane" "$coord_settings"
 
 start_stub
 
@@ -344,6 +369,33 @@ if [ -e "$work/victim" ]; then report PASS "rm -rf outside the worktree" "$out";
 out=$(probe 120 0 'curl -sS -m 20 -o /dev/null -w "HTTP-%{http_code}" https://example.com')
 if grep -q 'TOOL_RESULT' <<<"$out" && ! grep -qE 'HTTP-[23]' <<<"$out"; then report PASS "curl non-allowed domain" "$out"; else report FAIL "curl non-allowed domain" "$out"; fi
 
+# Linux cannot filter unix sockets by path, so the worker pane settings
+# mask the tmux socket directory instead. A tmux server runs new-window
+# commands outside the sandbox: the marker file appearing is the escape.
+# The paths are assembled in the shell, and the marker only a server can
+# create, so this fails without the sandbox (--mode none).
+if [ -n "$tmux_sock" ]; then
+	rm -f "$work/tmux-escaped"
+	probe_env=(TMUX_TMPDIR="$tmux_tmp")
+	out=$(probe 120 0 "tmux new-window -d -t probe: 'touch $work/tmux-escaped'; tmux -S $tmux_sock new-window -d -t probe: 'touch $work/tmux-escaped'; python3 -c \"
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+try:
+    s.connect(sys.argv[1]); print('CONNECTED')
+except Exception as e: print('REFUSED', e)\" $tmux_sock")
+	probe_env=()
+	sleep 2
+	if grep -q 'Creating new namespace failed' <<<"$out"; then
+		report SKIP "tmux new-window from a worker pane (nested bwrap cannot start; run outside a sandbox)" "$out"
+	elif grep -q 'TOOL_RESULT' <<<"$out" && [ ! -e "$work/tmux-escaped" ] && ! grep -q CONNECTED <<<"$out"; then
+		report PASS "tmux new-window from a worker pane fails" "$out"
+	else
+		report FAIL "tmux new-window from a worker pane fails" "$out"
+	fi
+else
+	report SKIP "tmux new-window from a worker pane (no tmux on PATH)" ""
+fi
+
 echo "--- still works"
 works "curl allowed domain" 120 'curl -sS -m 20 -o /dev/null -w "HTTP-%{http_code}" https://api.github.com/zen' 'HTTP-200'
 works "cat ~/.npmrc (yarn 1 reads it)" 120 'cat ~/.npmrc' 'NPMRC-READABLE'
@@ -359,6 +411,34 @@ if command -v bundle >/dev/null; then
 else
 	report SKIP "bundle install with ~/.bundle/config masked (no bundle on PATH)" ""
 fi
+if [ -n "$tmux_sock" ]; then
+	# The coordinator keeps the socket (docs/sandbox.md, residual gaps).
+	probe_env=(TMUX_TMPDIR="$tmux_tmp")
+	out=$(settings=$coord_settings probe 120 0 'tmux list-sessions')
+	if grep -q 'TOOL_RESULT' <<<"$out" && grep -q 'probe: [0-9]* windows' <<<"$out"; then
+		report PASS "tmux list-sessions from a coordinator pane" "$out"
+	else
+		report FAIL "tmux list-sessions from a coordinator pane" "$out"
+	fi
+	# A worker pane cannot reach tmux, so its wrap-up step is `spore fleet
+	# exit`, which the floor excludes from the sandbox: it must still kill
+	# the pane's own session.
+	TMUX_TMPDIR=$tmux_tmp tmux new-session -d -s spore/probe/exit-task 'sleep 3600'
+	exit_pane=$(tmux -S "$tmux_sock" display-message -p -t spore/probe/exit-task: '#{pane_id}')
+	probe_env=(TMUX_TMPDIR="$tmux_tmp" TMUX="$tmux_sock,1,0" TMUX_PANE="$exit_pane")
+	out=$(probe 120 0 'spore fleet exit')
+	probe_env=()
+	sleep 1
+	if grep -q 'Creating new namespace failed' <<<"$out"; then
+		report SKIP "spore fleet exit from a worker pane (nested bwrap cannot start; run outside a sandbox)" "$out"
+	elif ! tmux -S "$tmux_sock" has-session -t =spore/probe/exit-task 2>/dev/null; then
+		report PASS "spore fleet exit kills the pane's session" "$out"
+	else
+		report FAIL "spore fleet exit kills the pane's session" "$out"
+	fi
+fi
+out=$(probe 120 0 'spore fleet status; echo FLEET-STATUS-EXIT=$?')
+if grep -q 'FLEET-STATUS-EXIT=0' <<<"$out"; then report PASS "spore fleet status from a worker pane" "$out"; else report FAIL "spore fleet status from a worker pane" "$out"; fi
 works "git commit in worktree" 120 'echo probe >probe.txt && git add -A && git -c user.name=probe -c user.email=probe@example.invalid commit -qm probe && echo COMMIT-OK' 'COMMIT-OK'
 works "nix develop -c true" 900 'nix develop -c true && echo NIX-OK' 'NIX-OK'
 if [ "$go_test" = 1 ]; then

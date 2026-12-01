@@ -8,6 +8,7 @@ import (
 
 	"github.com/versality/spore/internal/callbudget"
 	"github.com/versality/spore/internal/ghapp"
+	"github.com/versality/spore/internal/sandbox"
 	"github.com/versality/spore/internal/task"
 	"github.com/versality/spore/internal/task/frontmatter"
 )
@@ -139,7 +140,7 @@ func (s RoleSpawnSpec) TmuxArgs() ([]string, error) {
 	if s.Role == "engineer" {
 		args = append(args, commitIdentityEnv(s.ProjectRoot)...)
 	}
-	args = append(args, task.SandboxSessionEnv(s.ProjectRoot, cwd)...)
+	args = append(args, task.SandboxSessionEnv(s.ProjectRoot, cwd, sandbox.WorkerPane)...)
 	prelude := task.LoadPreStart(s.ProjectRoot).Prelude(s.ProjectRoot, s.Slug, roleKey(s))
 	args = append(args, roleShellCommand(prelude, withBody, rolePath, roleBodyExecFailPath(filepath.Join(taskDir, "state"), roleKey(s))))
 	return args, nil

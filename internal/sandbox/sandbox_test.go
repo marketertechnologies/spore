@@ -62,22 +62,22 @@ func TestLoadRejectsBadSection(t *testing.T) {
 }
 
 func TestPaneSettings(t *testing.T) {
-	js, err := PaneSettings(Config{Enabled: true}, nil)
+	js, err := PaneSettings(Config{Enabled: true}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if js != `{"sandbox":{"enabled":true,"failIfUnavailable":true}}` {
 		t.Fatalf("bare pane settings = %s", js)
 	}
-	js, err = PaneSettings(Config{Enabled: true, AllowDomains: []string{"a.test"}, AllowWrite: []string{"~/x"}, ExcludedCommands: []string{"docker *"}}, []string{"/h/.local/state/spore/p/github.toml"})
+	js, err = PaneSettings(Config{Enabled: true, AllowDomains: []string{"a.test"}, AllowWrite: []string{"~/x"}, ExcludedCommands: []string{"docker *"}}, []string{"/tmp/tmux-1/"}, []string{"/h/.local/state/spore/p/github.toml"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"sandbox":{"enabled":true,"excludedCommands":["docker *"],"failIfUnavailable":true,"filesystem":{"allowWrite":["~/x"],"denyWrite":["/h/.local/state/spore/p/github.toml"]},"network":{"allowedDomains":["a.test"]}}}`
+	want := `{"sandbox":{"enabled":true,"excludedCommands":["docker *"],"failIfUnavailable":true,"filesystem":{"allowWrite":["~/x"],"denyRead":["/tmp/tmux-1/"],"denyWrite":["/h/.local/state/spore/p/github.toml"]},"network":{"allowedDomains":["a.test"]}}}`
 	if js != want {
 		t.Fatalf("pane settings =\n%s\nwant\n%s", js, want)
 	}
-	if js, _ := PaneSettings(Config{Enabled: false, AllowDomains: []string{"a.test"}}, nil); js != "" {
+	if js, _ := PaneSettings(Config{Enabled: false, AllowDomains: []string{"a.test"}}, nil, nil); js != "" {
 		t.Fatalf("opted-out project rendered %s", js)
 	}
 }
@@ -109,7 +109,7 @@ func TestPaneEnvRendersHostPolicyNotToml(t *testing.T) {
 		t.Fatal(err)
 	}
 	stubPolicy(t, Effective{Enabled: true, AllowDomains: []string{"pkg.example.com", "*"}}, nil)
-	env, err := PaneEnv(root)
+	env, err := PaneEnv(root, CoordinatorPane)
 	if err == nil || !strings.Contains(err.Error(), "differs from the host policy") || !strings.Contains(err.Error(), `"*" dropped`) {
 		t.Fatalf("err = %v, want the toml difference and the recheck drop reported", err)
 	}
@@ -122,7 +122,7 @@ func TestPaneEnvRendersHostPolicyNotToml(t *testing.T) {
 func TestPaneEnvHostDisable(t *testing.T) {
 	isolateState(t)
 	stubPolicy(t, Effective{Enabled: false}, nil)
-	env, err := PaneEnv(writeToml(t, "[sandbox]\nenabled = false\n"))
+	env, err := PaneEnv(writeToml(t, "[sandbox]\nenabled = false\n"), WorkerPane)
 	if err != nil || env != nil {
 		t.Fatalf("host opt-out: env %q err %v, want none", env, err)
 	}
@@ -151,7 +151,7 @@ func TestPaneEnvFailsClosed(t *testing.T) {
 				}
 			}
 			root := writeToml(t, tc.toml)
-			env, err := PaneEnv(root)
+			env, err := PaneEnv(root, CoordinatorPane)
 			if err == nil {
 				t.Fatal("want a warning")
 			}

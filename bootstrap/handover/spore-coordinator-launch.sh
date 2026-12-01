@@ -65,7 +65,7 @@ case "$provider" in
     # inherited value when spore cannot render (missing, too old, no
     # spore.toml).
     if command -v spore >/dev/null 2>&1 &&
-      sb=$(spore sandbox pane-settings --project "${SPORE_PROJECT_ROOT:-$PWD}" 2>/dev/null); then
+      sb=$(spore sandbox pane-settings --coordinator --project "${SPORE_PROJECT_ROOT:-$PWD}" 2>/dev/null); then
       SPORE_SANDBOX_SETTINGS="$sb"
     fi
     args=(--dangerously-skip-permissions)

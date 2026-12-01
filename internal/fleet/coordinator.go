@@ -177,7 +177,7 @@ func coordinatorSessionArgs(projectRoot, session, rolePath string, tomlCfg Coord
 	if v := coordinatorAutoConnectIDE(projectRoot); v != "" {
 		args = append(args, "-e", editor.AutoConnectIDEEnv+"="+v)
 	}
-	return append(args, task.SandboxSessionEnv(projectRoot, projectRoot)...), nil
+	return append(args, task.SandboxSessionEnv(projectRoot, projectRoot, sandbox.CoordinatorPane)...), nil
 }
 
 // coordinatorAgent picks the binary the coordinator session execs.

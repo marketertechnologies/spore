@@ -300,7 +300,10 @@ path.
 
 ## Constraints
 
-- Do not read another worker's tmux pane. Files only.
+- Do not read another worker's tmux pane. Files only. Your pane cannot
+  reach the tmux server (the sandbox masks its socket); when the
+  token monitor tells you to wrap up, end the session with `spore fleet
+  exit`, never a `tmux` command.
 - Do not modify the spec, the branch, or the engineer's response
   files. Your output is your verdict file.
 - Do not approve, merge, push, or post to the PR. The driver posts

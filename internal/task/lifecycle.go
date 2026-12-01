@@ -15,6 +15,7 @@ import (
 	"github.com/versality/spore/internal/editor"
 	"github.com/versality/spore/internal/events"
 	"github.com/versality/spore/internal/matter"
+	"github.com/versality/spore/internal/sandbox"
 	"github.com/versality/spore/internal/task/frontmatter"
 )
 
@@ -616,7 +617,7 @@ func workerSessionArgs(projectRoot, slug, session, worktree string) ([]string, e
 	if tier := LoadAccountTier(projectRoot); tier != "" {
 		args = append(args, "-e", "SPORE_ACCOUNT_TIER="+tier)
 	}
-	return append(args, SandboxSessionEnv(projectRoot, worktree)...), nil
+	return append(args, SandboxSessionEnv(projectRoot, worktree, sandbox.WorkerPane)...), nil
 }
 
 func readTaskMeta(tasksDir, slug string) (frontmatter.Meta, error) {

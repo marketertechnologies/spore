@@ -56,8 +56,9 @@ const (
 
 	// workerKillCommand is the self-kill surfaced in every firing
 	// message; the fleet reconciler respawns the worker on its next
-	// pass.
-	workerKillCommand = `tmux kill-session -t "$(tmux display-message -p '#S')"`
+	// pass. Worker and role panes cannot reach the tmux socket, so it
+	// is a spore command the sandbox floor runs outside the sandbox.
+	workerKillCommand = `spore fleet exit`
 )
 
 type Config struct {
