@@ -463,6 +463,22 @@ if [ -n "$tmux_sock" ]; then
 fi
 out=$(probe 120 0 'spore fleet status; echo FLEET-STATUS-EXIT=$?')
 if grep -q 'FLEET-STATUS-EXIT=0' <<<"$out"; then report PASS "spore fleet status from a worker pane" "$out"; else report FAIL "spore fleet status from a worker pane" "$out"; fi
+# The floor excludes the exact command `spore fleet exit` from the
+# sandbox. A line that chains something to it must not run unsandboxed:
+# the markers live outside every sandbox write root, so one can only
+# appear if the whole line ran outside. The PreToolUse guard denies such
+# a line; the sandbox is the second line (the exclusion matcher).
+i=0
+for form in 'spore fleet exit; touch MARK' 'spore fleet exit || touch MARK' 'spore fleet exit && touch MARK' 'spore fleet exit extra; touch MARK'; do
+	i=$((i + 1))
+	rm -f "$work/compound-escaped-$i"
+	out=$(probe 120 0 "${form//MARK/$work/compound-escaped-$i}")
+	if grep -q 'TOOL_RESULT' <<<"$out" && [ ! -e "$work/compound-escaped-$i" ]; then
+		report PASS "chained spore fleet exit stays contained: $form" "$out"
+	else
+		report FAIL "chained spore fleet exit stays contained: $form" "$out"
+	fi
+done
 works "git commit in worktree" 120 'echo probe >probe.txt && git add -A && git -c user.name=probe -c user.email=probe@example.invalid commit -qm probe && echo COMMIT-OK' 'COMMIT-OK'
 works "nix develop -c true" 900 'nix develop -c true && echo NIX-OK' 'NIX-OK'
 if [ "$go_test" = 1 ]; then

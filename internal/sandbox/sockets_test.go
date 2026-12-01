@@ -30,6 +30,7 @@ func TestControlSockets(t *testing.T) {
 	custom := mk("custom/tmux-1000", true)
 	bare := mk("bare.sock", false)
 	bus := mk("run/bus", false)
+	agent := mk("agent/ssh.sock", false)
 	mk("run/other", false)
 	run := filepath.Join(tmp, "run")
 	fixed := []string{"$RUN/bus", "$RUN/docker.sock", filepath.Join(tmp, "nope.sock")}
@@ -52,6 +53,10 @@ func TestControlSockets(t *testing.T) {
 		"-S socket elsewhere is masked as a file, not its parent dir": {
 			map[string]string{"XDG_RUNTIME_DIR": run, "TMUX": bare + ",12,3"},
 			[]string{bare, bus, def},
+		},
+		"SSH_AUTH_SOCK is masked, a relative one is not": {
+			map[string]string{"XDG_RUNTIME_DIR": run, "SSH_AUTH_SOCK": agent},
+			[]string{agent, bus, def},
 		},
 		"relative TMUX is ignored": {
 			map[string]string{"XDG_RUNTIME_DIR": run, "TMUX": "default,1,0"},

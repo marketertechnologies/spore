@@ -27,6 +27,14 @@ func TestPreToolUse_DefaultForbidden(t *testing.T) {
 		reasonHas string
 	}{
 		{"plain-ls", "ls -la", false, ""},
+		{"fleet-exit-alone", "spore fleet exit", false, ""},
+		{"fleet-exit-semicolon", "spore fleet exit; touch /x", true, "run it alone"},
+		{"fleet-exit-and", "spore fleet exit && touch /x", true, "run it alone"},
+		{"fleet-exit-or", "spore fleet exit || touch /x", true, "run it alone"},
+		{"fleet-exit-after-chain", "cd /tmp && spore fleet exit", true, "run it alone"},
+		{"fleet-exit-arg", "spore fleet exit extra", true, "run it alone"},
+		{"fleet-exit-subshell", "echo $(spore fleet exit)", true, "run it alone"},
+		{"fleet-exit-prose", `git commit -m "wrap up with spore fleet exit"`, false, ""},
 		{"sudo-anything", "sudo apt update", true, "sudo"},
 		{"sudo-mid-pipe", "ls | sudo tee /etc/x", false, ""},
 		{"rm-rf-root", "rm -rf /", true, "rm -rf"},

@@ -14,6 +14,9 @@ import (
 // policy. Problems are warnings: a spawn never fails over them, and a
 // policy that cannot be fetched keeps the sandbox on without extras.
 func SandboxSessionEnv(projectRoot, dir string, kind sandbox.PaneKind) []string {
+	if kind == sandbox.WorkerPane {
+		sandbox.EnsureTmuxDirs()
+	}
 	env, err := sandbox.PaneEnv(projectRoot, kind)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "spore: %s: %v\n", projectRoot, err)

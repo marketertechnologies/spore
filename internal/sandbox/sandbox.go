@@ -337,35 +337,48 @@ const (
 )
 
 // hostSocketPaths are fixed host control sockets (container engines,
-// the systemd user manager) that a masked pane must not reach. Entries
-// under "$RUN/" resolve against $XDG_RUNTIME_DIR or /run/user/<uid>.
+// the system and user buses, the systemd managers, key agents) that a
+// masked pane must not reach. Entries under "$RUN/" resolve against
+// $XDG_RUNTIME_DIR or /run/user/<uid>. The list is best effort: Linux
+// cannot filter unix sockets by path, so any socket not named here (the
+// nix daemon's, a database's, one in a custom location) stays open.
 var hostSocketPaths = []string{
-	"/run/docker.sock", "/var/run/docker.sock", "/run/podman",
-	"$RUN/docker.sock", "$RUN/podman", "$RUN/bus", "$RUN/systemd/private",
+	"/run/docker.sock", "/var/run/docker.sock", "/run/podman", "/run/containerd",
+	"/run/crio", "/run/dbus/system_bus_socket", "/run/systemd/private",
+	"$RUN/docker.sock", "$RUN/podman", "$RUN/containerd", "$RUN/bus",
+	"$RUN/systemd/private", "$RUN/gnupg", "$RUN/ssh-agent.socket", "$RUN/keyring",
 }
 
 // HostControlSockets lists the existing paths a worker pane must not
 // reach: the tmux socket directories and the other host control
 // sockets, where a connect runs a command outside the sandbox
-// (`tmux new-window`, `docker run`, `systemd-run --user`). Linux cannot
-// filter unix sockets by path, so the paths ride as denyRead entries,
-// which the runtime masks with a tmpfs (a directory) or /dev/null (a
-// file). Only existing paths are listed. tmux keeps its socket in a
-// `tmux-<uid>` directory under $TMUX_TMPDIR or /tmp, and `-S` puts one
-// anywhere ($TMUX names it). A `tmux-*` directory is masked whole; any
-// other socket is masked as a file, so a socket in /tmp itself never
-// takes /tmp with it. The tmux directories are created (mode 0700, as
-// tmux itself does) when absent, so a pane spawned before any tmux
-// server ran on the host is still masked and the mask does not fail
-// open; a $TMUX_TMPDIR that the renderer does not see is still missed.
+// (`tmux new-window`, `docker run`, `systemd-run`) or uses a credential
+// (`$SSH_AUTH_SOCK`, gpg-agent). Linux cannot filter unix sockets by
+// path, so the paths ride as denyRead entries, which the runtime masks
+// with a tmpfs (a directory) or /dev/null (a file). Only existing paths
+// are listed; it creates nothing (EnsureTmuxDirs does, in the spawn
+// path). tmux keeps its socket in a `tmux-<uid>` directory under
+// $TMUX_TMPDIR or /tmp, and `-S` puts one anywhere ($TMUX names it). A
+// `tmux-*` directory is masked whole; any other socket is masked as a
+// file, so a socket in /tmp itself never takes /tmp with it. The paths
+// come from the rendering process's environment, which for a spawn is
+// the environment of the tmux client that creates the pane's session, so
+// it addresses the same server.
 func HostControlSockets() []string {
-	uid := os.Getuid()
-	tmuxDir := fmt.Sprintf("tmux-%d", uid)
+	return controlSockets(os.Getuid(), "/tmp", os.Getenv, hostSocketPaths)
+}
+
+// EnsureTmuxDirs creates the tmux socket directories (mode 0700, as
+// tmux does) that a spawn is about to be masked over when they are
+// absent, so a pane spawned before any tmux server ran on the host is
+// still masked. Spawn paths call it before rendering; read-only renders
+// do not.
+func EnsureTmuxDirs() {
+	tmuxDir := fmt.Sprintf("tmux-%d", os.Getuid())
 	ensureDir(filepath.Join("/tmp", tmuxDir))
 	if d := os.Getenv("TMUX_TMPDIR"); d != "" {
 		ensureDir(filepath.Join(d, tmuxDir))
 	}
-	return controlSockets(os.Getuid(), "/tmp", os.Getenv, hostSocketPaths)
 }
 
 // ensureDir creates dir (mode 0700) when its parent exists; errors are
@@ -395,6 +408,9 @@ func controlSockets(uid int, tmpRoot string, getenv func(string) string, fixed [
 				cand = append(cand, sock)
 			}
 		}
+	}
+	if a := getenv("SSH_AUTH_SOCK"); filepath.IsAbs(a) {
+		cand = append(cand, a)
 	}
 	for _, p := range fixed {
 		if rest, ok := strings.CutPrefix(p, "$RUN/"); ok {
@@ -448,14 +464,16 @@ func PaneEnv(projectRoot string, kind PaneKind) ([]string, error) {
 	return []string{"-e", EnvVar + "=" + js}, err
 }
 
-// RefreshShell is a POSIX shell prelude for coordinator launches that
-// re-renders EnvVar from
+// RefreshShell is a POSIX shell prelude that re-renders EnvVar from
 // the host policy at exec time, so a pane respawned inside an existing
 // tmux session does not reuse the value the session was created with.
-// It leaves the inherited value alone when spore is not on PATH or
-// cannot render (an older spore without the subcommand, no
-// spore.toml), and clears it when the policy turns the sandbox off. stderr is
-// dropped: the agent takes the pane over right away.
+// Only coordinator launches use it, and it renders the coordinator
+// variant (--coordinator: tmux stays reachable); worker and role panes
+// are always new sessions, so they take the value rendered at spawn. It
+// leaves the inherited value alone when spore is not on PATH or cannot
+// render (an older spore without the subcommand, no spore.toml), and
+// clears it when the policy turns the sandbox off. stderr is dropped:
+// the agent takes the pane over right away.
 func RefreshShell(projectRoot string) string {
 	return `if command -v spore >/dev/null 2>&1 && _spore_sb=$(spore sandbox pane-settings --coordinator --project ` +
 		shellQuote(projectRoot) + ` 2>/dev/null); then if [ -n "$_spore_sb" ]; then export ` + EnvVar +
