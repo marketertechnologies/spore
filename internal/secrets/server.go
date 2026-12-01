@@ -32,6 +32,9 @@ type Server struct {
 	agentUID  int
 	agentHome string
 	pilotGID  string
+	// approverGID is "" when the approver group does not exist (only
+	// root approves then).
+	approverGID string
 
 	policyMu sync.Mutex
 
@@ -75,6 +78,17 @@ func NewServer(cfg *Config) (*Server, error) {
 			}
 		}
 	}
+	switch g, err := user.LookupGroup(cfg.ApproverGroup()); {
+	case err == nil:
+		s.approverGID = g.Gid
+		if u, err := user.LookupId(strconv.Itoa(s.agentUID)); err == nil {
+			if gids, err := u.GroupIds(); err == nil && slices.Contains(gids, g.Gid) {
+				return nil, fmt.Errorf("secrets: agent user %s is in sandbox approver group %s; agents could approve their own sandbox requests", u.Username, g.Name)
+			}
+		}
+	case cfg.SandboxApproverGroup != "":
+		return nil, fmt.Errorf("secrets: sandbox_approver_group: %w", err)
+	}
 	if err := os.MkdirAll(cfg.StateDir, 0o750); err != nil {
 		return nil, fmt.Errorf("secrets: state dir: %w", err)
 	}
@@ -101,7 +115,9 @@ type Caller struct {
 	UID, PID int
 	// Pilot is root or a member of the pilot group: a human.
 	Pilot bool
-	// Agent is the agent user (and not a pilot).
+	// Approver is root or a member of the sandbox approver group.
+	Approver bool
+	// Agent is the agent user (and not a pilot or approver).
 	Agent bool
 	Name  string
 }
@@ -114,18 +130,17 @@ func (s *Server) caller(conn net.Conn) (Caller, error) {
 	c := Caller{UID: uid, PID: pid, Name: strconv.Itoa(uid)}
 	if u, err := user.LookupId(strconv.Itoa(uid)); err == nil {
 		c.Name = u.Username
-		if s.pilotGID != "" {
-			if gids, err := u.GroupIds(); err == nil && slices.Contains(gids, s.pilotGID) {
-				c.Pilot = true
-			}
+		if gids, err := u.GroupIds(); err == nil {
+			c.Pilot = s.pilotGID != "" && slices.Contains(gids, s.pilotGID)
+			c.Approver = s.approverGID != "" && slices.Contains(gids, s.approverGID)
 		}
 	}
 	if uid == 0 {
-		c.Pilot = true
+		c.Pilot, c.Approver = true, true
 	}
-	c.Agent = !c.Pilot && uid == s.agentUID
-	if !c.Pilot && !c.Agent {
-		return c, fmt.Errorf("uid %d is neither the agent user nor a pilot", uid)
+	c.Agent = !c.Pilot && !c.Approver && uid == s.agentUID
+	if !c.Pilot && !c.Approver && !c.Agent {
+		return c, fmt.Errorf("uid %d is neither the agent user, a pilot nor a sandbox approver", uid)
 	}
 	return c, nil
 }
@@ -240,6 +255,14 @@ func (s *Server) dispatch(c Caller, req Request, payload []byte) (Response, []by
 		return s.sandboxPolicy(req)
 	case OpSandboxImport:
 		return s.sandboxImport(c, req), nil
+	case OpSandboxRequest:
+		return s.sandboxRequest(c, req), nil
+	case OpSandboxRequests:
+		return s.sandboxRequests(req)
+	case OpSandboxApprove:
+		return s.sandboxApprove(c, req), nil
+	case OpSandboxDeny:
+		return s.sandboxDeny(c, req), nil
 	}
 	return fail("unknown op %q", req.Op)
 }

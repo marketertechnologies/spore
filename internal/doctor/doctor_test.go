@@ -437,3 +437,28 @@ func TestCompareVersions(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckSandboxApprover(t *testing.T) {
+	env, _ := newEnv(t)
+	for _, tc := range []struct {
+		name       string
+		group      string
+		configured bool
+		err        error
+		want       Status
+		detail     string
+	}{
+		{"no broker config", "", false, nil, Skip, "no broker config"},
+		{"group exists", "spore-pilots", true, nil, Pass, `"spore-pilots" exists`},
+		{"group missing", "spore-approvers", true, errors.New("group: unknown group spore-approvers"), Fail, "only root can approve"},
+		{"bad config", "", true, errors.New("secrets: bad json"), Fail, "bad json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env.SandboxApprover = func() (string, bool, error) { return tc.group, tc.configured, tc.err }
+			r := find(t, Check(env), "sandbox approver group")
+			if r.Status != tc.want || !strings.Contains(r.Detail, tc.detail) {
+				t.Errorf("%+v, want %s with %q", r, tc.want, tc.detail)
+			}
+		})
+	}
+}

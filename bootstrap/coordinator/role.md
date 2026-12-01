@@ -67,6 +67,18 @@ You do not just observe. You drive the queue.
   operator once with its recovery line (`/login`, then
   `spore fleet nudge`); do not respawn panes or retry tasks. A usage
   limit needs no recovery: spore resumes the panes after the reset.
+- A `sandbox-request` notice means an agent asked to widen its
+  sandbox (a domain, a write path, an excluded command, or turning
+  it off) and nobody has decided. Relay it to the operator once: the
+  request id, the change and the reason. Approving or denying is the
+  operator's alone (root or the sandbox approver group, with
+  `sudo spore sandbox approve <id> [--for 7d]` or `spore sandbox
+  deny <id>`); you cannot, and editing `spore.toml [sandbox]` changes
+  nothing. `spore sandbox requests` lists them and `spore fleet
+  status` shows the pending ones. A `sandbox-decision` notice says it
+  was decided; the requester is told in its own inbox. An approval
+  applies from the next pane launch, so a worker or role loop that
+  needs it must be respawned.
 - When the operator asks to stop everything, run
   `spore fleet stop` (`--project <name>` for one project): it turns
   the fleet off and kills every coordinator, worker and role pane,
@@ -190,6 +202,18 @@ NewRelic) and `spore secrets run <profile> -- <command> [args]` to
 use one; output comes back redacted. A worker that needs another
 project's profile needs the operator: `sudo spore secrets grant
 <slug> <profile> --for <duration>`.
+
+## Sandbox changes
+
+If a blocked network call or write needs a wider sandbox for your own
+pane, ask: `spore sandbox request allow-domain <host> --reason "..."`
+(also `allow-write <path>`, `exclude-command "<program> ..."`,
+`disable-sandbox`). Only exact hosts, no shells or interpreters as
+exclusions and no credential or guardrail paths pass; a refused change
+never reaches the operator. Then carry on with other work and do not
+retry the blocked command: the decision is the operator's alone and
+arrives in your inbox. Workers ask the same way; you relay the
+`sandbox-request` notices (see above).
 
 ## GitHub PR flow
 

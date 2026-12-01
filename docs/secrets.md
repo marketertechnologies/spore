@@ -98,6 +98,7 @@ The broker hides values; it cannot make an unsafe command safe. Narrow every pat
 - **Agents** (any caller with `SPORE_TASK_SLUG`: workers, role-loop agents, and coordinators, whose panes carry `SPORE_TASK_SLUG=coordinator`): their own project's profiles plus live grants. Grant another project's coordinator a profile with the slug `coordinator`.
 - **A caller with no `SPORE_TASK_SLUG`** (a plain shell as the agent user): every profile, every project.
 - **Pilots and root**: everything, plus `grant`, `revoke`, re-enabling the fleet and changing the host sandbox policy (`sudo spore sandbox import`).
+- **The sandbox approver group** (`sandbox_approver_group`, NixOS `sandboxApproverGroup`, default `spore-pilots`) and root: approve or deny agent sandbox change requests (below). It is its own group, not `pilot_group`: the default is the same group, but a host may narrow approval without narrowing secrets access. The agent user must not be in it (the broker refuses to start, as for `pilot_group`).
 - **Any caller** reads a project's effective sandbox policy (`op sandbox`): it is what that project's panes launch with, not a secret.
 
 ```
@@ -109,6 +110,26 @@ spore secrets grants
 Grants expire on their own (at most 7 days) and are logged. `--project` defaults to the project of the current directory; it is the worker's project, not the profile's.
 
 Coordinator and workers run as one uid, so the broker cannot tell them apart: project and task are what the caller claims (from its environment). The scoping limits mistakes and prompt-injected sprawl; it is not a security boundary between agents. The boundary is the value: whatever profile a caller reaches, it gets command output, never credentials.
+
+## Sandbox change requests
+
+An agent that needs a wider sandbox asks; a human decides through a channel the agent cannot forge. The broker is the gate: it sees the caller's uid on the socket (`SO_PEERCRED`), so `approve` and `deny` are refused for the agent uid whatever it sends, and for a pilot who is not in the approver group.
+
+```
+spore sandbox request allow-domain|allow-write|exclude-command <value> --reason "..."   # any agent
+spore sandbox request disable-sandbox --reason "..."                                     # any agent
+spore sandbox requests [--all]                                                           # any caller
+sudo spore sandbox approve <id> [--for 7d] [--disable-sandbox]                           # root, approver group
+sudo spore sandbox deny <id> [--reason "..."]                                            # root, approver group
+```
+
+- **Ops.** `sandbox-request`, `sandbox-requests`, `sandbox-approve`, `sandbox-deny` on the broker socket (like `grant`). Requests live in `<state_dir>/sandbox-requests.json` (broker-owned, mode 0640, decided ones pruned after 14 days). Approving writes the host policy (`sandbox-policy.json`, docs/sandbox.md) atomically under the same lock, so two approvers racing on one request cannot both apply it.
+- **Validation** runs at request time and again at approve time, with the policy's own rules (docs/sandbox.md): a domain must be an exact host (a wildcard goes through `sudo spore sandbox import`), no shell, interpreter or launcher as an excluded command, no credential or guardrail write path. A refused change never reaches the operator. A request needs a one-line reason (up to 500 bytes); a duplicate of a pending request returns the existing id; a project holds at most 20 pending requests; the project must be one the broker serves. Project and task slug are what the caller claims, like everywhere else here: a label shown to the operator, not proof.
+- **`disable-sandbox`** is its own kind: approving it needs `--disable-sandbox`, and `--disable-sandbox` on any other kind is refused. Prefer `--for` on it.
+- **`--for`** takes `90m`, `12h`, `7d` or `2w` (at most 365 days). Without it the approval holds until removed (`sudo spore sandbox import` replaces the entry). Each stored value carries `approved_by`, `approved_at` and `expires_at`; expired values drop at render. An approval applies from the next pane launch: coordinator respawns re-render already, a worker or role loop needs a respawn.
+- **Notification.** The requesting command shows the request on every attached tmux client (the alert path) and drops a coordinator inbox message (source `sandbox-request`); `spore fleet status` lists pending requests until decided. The broker cannot write the agents' state and the approver runs as another uid, so the fleet reconcile tick announces decisions: a coordinator inbox message (source `sandbox-decision`) and a message in the requesting task's inbox (not for a finished task). Each notice is sent once.
+- **Audit.** Every request and decision goes to the broker's `audit.log` (op, request id, change, reason, caller, whether an approver) and, as `sandbox.request` / `sandbox.decision`, to the project's `events.jsonl` (no reason text, no secrets).
+- **Operator workflow.** See the notice, run `spore sandbox requests`, then `sudo spore sandbox approve <id> --for 7d` or `spore sandbox deny <id> --reason "..."`. `spore doctor` (`sandbox approver group`) fails when the configured group does not exist; only root can approve then.
 
 ## GitHub
 

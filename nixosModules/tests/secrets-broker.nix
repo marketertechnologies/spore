@@ -123,6 +123,21 @@
       machine.succeed(f"runuser -u pilot -- env SPORE_FLEET_FLAG={flag} {spore} fleet enable")
       machine.succeed(f"test -e {flag}")
 
+      # Sandbox change requests: an agent asks, only root or the
+      # approver group decides, and a refused kind never queues.
+      out = machine.fail(agent(f"{spore} sandbox request allow-domain '*' --reason x 2>&1", "t1"))
+      assert "refused" in out, out
+      out = machine.succeed(agent(f"{spore} sandbox request allow-domain pkg.example.com --reason 'need the gem' 2>&1", "t1"))
+      assert "queued" in out, out
+      rid = out.split(":")[0].strip()
+      out = machine.fail(agent(f"{spore} sandbox approve {rid} 2>&1"))
+      assert "refused" in out, out
+      out = machine.succeed(agent(f"{spore} sandbox requests"))
+      assert "pending" in out and "pkg.example.com" in out, out
+      machine.succeed(f"runuser -u pilot -- {spore} sandbox approve {rid} --for 7d")
+      out = machine.succeed(agent(f"{spore} sandbox requests"))
+      assert "approved" in out, out
+
       # Every call is logged, and the log carries no value.
       audit_log = "/var/lib/spore-secrets/state/audit.log"
       machine.succeed(f"grep -q '\"op\":\"run\"' {audit_log}")

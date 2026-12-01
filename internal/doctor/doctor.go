@@ -77,6 +77,10 @@ type Env struct {
 	// SandboxPolicy reports every project's effective host sandbox
 	// policy: fileErr is set when the policy file is unreadable.
 	SandboxPolicy func() (fileErr string, projects map[string]sandbox.Effective, err error)
+	// SandboxApprover names the broker's sandbox approver group and
+	// whether it exists on this host; configured is false when there
+	// is no broker config.
+	SandboxApprover func() (group string, configured bool, err error)
 }
 
 // Check runs every check in order.
@@ -96,6 +100,7 @@ func Check(env Env) []Result {
 	out = append(out, checkBundleConfig(env))
 	out = append(out, checkKillSwitch(env))
 	out = append(out, checkSandboxPolicy(env))
+	out = append(out, checkSandboxApprover(env))
 	return out
 }
 
@@ -742,4 +747,23 @@ func checkSandboxPolicy(env Env) Result {
 	default:
 		return Result{name, Pass, fmt.Sprintf("%d project(s), every value valid", len(names))}
 	}
+}
+
+// checkSandboxApprover fails when the group that may approve agent
+// sandbox requests does not exist: nobody but root could then approve.
+func checkSandboxApprover(env Env) Result {
+	const name = "sandbox approver group"
+	if env.SandboxApprover == nil {
+		return Result{name, Skip, "no probe"}
+	}
+	group, configured, err := env.SandboxApprover()
+	switch {
+	case !configured && err == nil:
+		return Result{name, Skip, "no broker config on this host"}
+	case err != nil && group == "":
+		return Result{name, Fail, err.Error()}
+	case err != nil:
+		return Result{name, Fail, fmt.Sprintf("group %q: %v; only root can approve sandbox requests (set services.spore-fleet.secrets.sandboxApproverGroup to an existing group)", group, err)}
+	}
+	return Result{name, Pass, fmt.Sprintf("group %q exists", group)}
 }

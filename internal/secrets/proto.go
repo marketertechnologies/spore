@@ -30,6 +30,14 @@ const (
 	// OpSandboxImport replaces a project's host sandbox policy entry;
 	// root or the pilot group only.
 	OpSandboxImport = "sandbox-import"
+	// OpSandboxRequest queues an agent's sandbox change for approval
+	// (any caller); OpSandboxRequests lists pending and recent ones
+	// (any caller); OpSandboxApprove and OpSandboxDeny decide one
+	// (root or the sandbox approver group only).
+	OpSandboxRequest  = "sandbox-request"
+	OpSandboxRequests = "sandbox-requests"
+	OpSandboxApprove  = "sandbox-approve"
+	OpSandboxDeny     = "sandbox-deny"
 )
 
 // Request is one call. The first line on the wire is its JSON; when
@@ -60,7 +68,7 @@ type Request struct {
 	Enable bool `json:"enable,omitempty"`
 
 	// Data carries a structured argument (OpSandboxImport: a
-	// sandbox.ImportRequest).
+	// sandbox.ImportRequest; the other sandbox ops: a SandboxOpData).
 	Data json.RawMessage `json:"data,omitempty"`
 
 	PayloadSize int64 `json:"payload_size,omitempty"`
