@@ -10,20 +10,27 @@ import (
 )
 
 type auditEntry struct {
-	Time    time.Time `json:"time"`
-	UID     int       `json:"uid"`
-	PID     int       `json:"pid"`
-	User    string    `json:"user"`
-	Pilot   bool      `json:"pilot,omitempty"`
-	Op      string    `json:"op"`
-	Project string    `json:"project,omitempty"`
-	Task    string    `json:"task,omitempty"`
-	Profile string    `json:"profile,omitempty"`
-	Command string    `json:"command,omitempty"`
-	Args    []string  `json:"args,omitempty"`
-	Branch  string    `json:"branch,omitempty"`
-	Exit    int       `json:"exit"`
-	Error   string    `json:"error,omitempty"`
+	Time  time.Time `json:"time"`
+	UID   int       `json:"uid"`
+	PID   int       `json:"pid"`
+	User  string    `json:"user"`
+	Pilot bool      `json:"pilot,omitempty"`
+	// Approver is set for a caller in the sandbox approver group.
+	Approver bool     `json:"approver,omitempty"`
+	Op       string   `json:"op"`
+	Project  string   `json:"project,omitempty"`
+	Task     string   `json:"task,omitempty"`
+	Profile  string   `json:"profile,omitempty"`
+	Command  string   `json:"command,omitempty"`
+	Args     []string `json:"args,omitempty"`
+	Branch   string   `json:"branch,omitempty"`
+	// Sandbox request ops: the request id, the change and its reason
+	// (agent text, redacted like arguments).
+	ReqID  string `json:"req_id,omitempty"`
+	Change string `json:"change,omitempty"`
+	Reason string `json:"reason,omitempty"`
+	Exit   int    `json:"exit"`
+	Error  string `json:"error,omitempty"`
 }
 
 // audit appends one JSON line per call to <state_dir>/audit.log.
@@ -39,6 +46,10 @@ func (s *Server) audit(c Caller, req Request, resp Response) {
 		Time: s.now().UTC(), UID: c.UID, PID: c.PID, User: c.Name, Pilot: c.Pilot,
 		Op: req.Op, Project: req.Project, Task: req.Task, Profile: req.Profile,
 		Command: req.Command, Args: args, Branch: req.Branch, Exit: resp.Exit, Error: r.String(resp.Error),
+		Approver: c.Approver && !c.Pilot,
+	}
+	if id, change, reason := sandboxAuditFields(req, resp); id != "" || change != "" {
+		e.ReqID, e.Change, e.Reason = id, r.String(change), r.String(reason)
 	}
 	b, err := json.Marshal(e)
 	if err != nil {
@@ -69,4 +80,30 @@ func (s *Server) redactor(project string) *redact.Redactor {
 		files = append(files, filepath.Join(s.cfg.SecretsDir, name, "secrets.env"))
 	}
 	return redact.NewFromFiles(files)
+}
+
+// sandboxAuditFields names the request a sandbox request op touched:
+// its id (from the reply for a new request), the change and the reason
+// or decision reason. Values are what validation accepted or refused.
+func sandboxAuditFields(req Request, resp Response) (id, change, reason string) {
+	switch req.Op {
+	case OpSandboxRequest, OpSandboxApprove, OpSandboxDeny:
+	default:
+		return "", "", ""
+	}
+	d, _ := decodeOpData(req)
+	id, reason = d.ID, d.Reason
+	if d.Kind != "" {
+		change = d.Kind
+		if d.Value != "" {
+			change += " " + d.Value
+		}
+	}
+	if len(resp.Data) > 0 {
+		var r SandboxRequest
+		if json.Unmarshal(resp.Data, &r) == nil && r.ID != "" {
+			id, change = r.ID, r.Describe()
+		}
+	}
+	return id, change, reason
 }

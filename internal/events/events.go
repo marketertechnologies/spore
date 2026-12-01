@@ -40,6 +40,8 @@ const (
 	RolePhase          = "role.phase"
 	RoleVerdict        = "role.verdict"
 	Alert              = "alert"
+	SandboxRequest     = "sandbox.request"
+	SandboxDecision    = "sandbox.decision"
 	ReconcileSkipped   = "reconcile.skipped"
 	ReconcileFailed    = "reconcile.failed"
 	PROpened           = "pr.opened"

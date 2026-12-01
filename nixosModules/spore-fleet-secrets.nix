@@ -73,6 +73,7 @@ let
   brokerConfig = {
     agent_user = fleet.user;
     pilot_group = cfg.pilotGroup;
+    sandbox_approver_group = cfg.sandboxApproverGroup;
     secrets_dir = cfg.secretsDir;
     state_dir = cfg.stateDir;
     fleet_flag = cfg.fleetFlag;
@@ -119,6 +120,24 @@ in
       type = lib.types.listOf lib.types.str;
       default = [ ];
       description = "Users added to `pilotGroup`.";
+    };
+
+    sandboxApproverGroup = lib.mkOption {
+      type = lib.types.str;
+      default = "spore-pilots";
+      description = ''
+        Group whose members (and root) may approve or deny agent
+        requests to widen their sandbox (`spore sandbox approve`).
+        Separate from `pilotGroup` so approval can be narrower than
+        secrets access; the default is the same group. Must exist
+        (the module creates it) and must not contain the agent user.
+      '';
+    };
+
+    sandboxApprovers = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Users added to `sandboxApproverGroup` (and to the broker socket group).";
     };
 
     secretsDir = lib.mkOption {
@@ -193,6 +212,10 @@ in
         message = "services.spore-fleet.secrets.pilots must not contain the agent user ${fleet.user}.";
       }
       {
+        assertion = !(builtins.elem fleet.user cfg.sandboxApprovers);
+        message = "services.spore-fleet.secrets.sandboxApprovers must not contain the agent user ${fleet.user}.";
+      }
+      {
         assertion = fleet.user != cfg.user;
         message = "services.spore-fleet.secrets.user must differ from services.spore-fleet.user.";
       }
@@ -203,9 +226,12 @@ in
       group = cfg.user;
       home = "/var/lib/spore-secrets";
     };
-    users.groups.${cfg.user} = { };
-    users.groups.${cfg.pilotGroup}.members = cfg.pilots;
-    users.groups.spore-secrets-clients.members = [ fleet.user ] ++ cfg.pilots;
+    users.groups = lib.mkMerge [
+      { ${cfg.user} = { }; }
+      { ${cfg.pilotGroup}.members = cfg.pilots; }
+      { ${cfg.sandboxApproverGroup}.members = cfg.sandboxApprovers; }
+      { spore-secrets-clients.members = [ fleet.user ] ++ cfg.pilots ++ cfg.sandboxApprovers; }
+    ];
 
     environment.etc."spore/secrets-broker.json".source = configFile;
     environment.variables.SPORE_FLEET_FLAG = cfg.fleetFlag;

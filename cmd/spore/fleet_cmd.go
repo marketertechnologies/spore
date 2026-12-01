@@ -16,6 +16,7 @@ import (
 	"github.com/versality/spore/internal/events"
 	"github.com/versality/spore/internal/fleet"
 	"github.com/versality/spore/internal/hooks"
+	"github.com/versality/spore/internal/secrets"
 	"github.com/versality/spore/internal/sporetoml"
 	"github.com/versality/spore/internal/task"
 
@@ -300,6 +301,15 @@ func runFleetStatus(args []string) error {
 	root, err := os.Getwd()
 	if err != nil {
 		return err
+	}
+	if name, err := task.ProjectName(root); err == nil {
+		for _, r := range secrets.PendingSandboxRequests(name) {
+			by := r.Requester
+			if by == "" {
+				by = r.RequestedBy
+			}
+			fmt.Printf("sandbox request: %s %s by %s, waiting for the operator (sudo spore sandbox approve %s)\n", r.ID, r.Describe(), by, r.ID)
+		}
 	}
 	if line, err := fleet.CoordinatorAgentLine(root); err != nil {
 		fmt.Printf("coordinator: %v\n", err)

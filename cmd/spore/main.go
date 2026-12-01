@@ -52,7 +52,7 @@ Commands:
   gh         Act on GitHub as the project's GitHub App (config, token, exec).
   report     Morning digest: the events ledger plus live task and fleet state.
   doctor     Drift checks (binary, managed settings, Claude Code, units, secrets).
-  sandbox    Claude Code sandbox settings for spore panes (settings, prepare).
+  sandbox    Claude Code sandbox settings for spore panes (settings, request, approve).
   secrets    Use project secrets through the secrets broker without reading them.
 `
 

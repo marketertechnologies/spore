@@ -25,6 +25,10 @@ const (
 	DefaultSocketPath = "/run/spore-secrets/broker.sock"
 )
 
+// DefaultApproverGroup is the sandbox approver group when the config
+// names none. It is not pilot_group's broader "pilots".
+const DefaultApproverGroup = "spore-pilots"
+
 // DefaultPushBranch is the branch shape the broker pushes when a
 // project sets none: the role loop's task branches.
 const DefaultPushBranch = `^wt/[A-Za-z0-9._-]+$`
@@ -38,6 +42,11 @@ type Config struct {
 	// PilotGroup members (and root) may grant profiles and re-enable
 	// the fleet. The agent user must not be in it.
 	PilotGroup string `json:"pilot_group"`
+	// SandboxApproverGroup members (and root) may approve or deny
+	// agent sandbox change requests. Empty means DefaultApproverGroup,
+	// which need not exist (then only root approves). The agent user
+	// must not be in it.
+	SandboxApproverGroup string `json:"sandbox_approver_group"`
 	// SecretsDir holds secrets.env (global), <project>/secrets.env and
 	// <project>/github.toml plus the App key.
 	SecretsDir string `json:"secrets_dir"`
@@ -90,6 +99,14 @@ type Command struct {
 var nameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 var varRE = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 
+// ApproverGroup is the group whose members approve sandbox requests.
+func (c *Config) ApproverGroup() string {
+	if c.SandboxApproverGroup != "" {
+		return c.SandboxApproverGroup
+	}
+	return DefaultApproverGroup
+}
+
 // ConfigPath is $SPORE_SECRETS_CONFIG or DefaultConfigPath.
 func ConfigPath() string {
 	if p := os.Getenv("SPORE_SECRETS_CONFIG"); p != "" {
@@ -140,6 +157,9 @@ func (c *Config) Validate() error {
 	}
 	if c.StateDir == "" || !filepath.IsAbs(c.StateDir) {
 		return fmt.Errorf("state_dir must be an absolute path")
+	}
+	if c.SandboxApproverGroup != "" && !nameRE.MatchString(c.SandboxApproverGroup) {
+		return fmt.Errorf("sandbox_approver_group %q: bad group name", c.SandboxApproverGroup)
 	}
 	if c.FleetFlag != "" && !filepath.IsAbs(c.FleetFlag) {
 		return fmt.Errorf("fleet_flag must be an absolute path")

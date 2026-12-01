@@ -2,11 +2,13 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strings"
 
@@ -115,6 +117,8 @@ func runDoctor(args []string, stdout io.Writer) (int, error) {
 		Render:        hooks.ManagedSettings,
 		FleetEnabled:  fleet.Enabled,
 		SandboxPolicy: doctorSandboxPolicy,
+
+		SandboxApprover: doctorSandboxApprover,
 	})
 	fails, warns := doctor.Counts(results)
 	if *asJSON {
@@ -214,4 +218,17 @@ func runDoctorMain(args []string) int {
 func doctorSandboxPolicy() (string, map[string]sandbox.Effective, error) {
 	rep, err := secrets.SandboxReport()
 	return rep.Error, rep.Projects, err
+}
+
+func doctorSandboxApprover() (string, bool, error) {
+	cfg, err := secrets.LoadConfig(secrets.ConfigPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", true, err
+	}
+	group := cfg.ApproverGroup()
+	_, err = user.LookupGroup(group)
+	return group, true, err
 }

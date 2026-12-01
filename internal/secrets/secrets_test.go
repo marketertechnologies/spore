@@ -471,7 +471,7 @@ func TestPeerCredRefusesStrangers(t *testing.T) {
 	go s.Serve(l)
 	t.Setenv("SPORE_SECRETS_SOCKET", sock)
 	_, _, err = Call(Request{Op: OpList}, nil, 5*time.Second)
-	if os.Getuid() != 0 && (err == nil || !strings.Contains(err.Error(), "neither the agent user nor a pilot")) {
+	if os.Getuid() != 0 && (err == nil || !strings.Contains(err.Error(), "neither the agent user, a pilot nor a sandbox approver")) {
 		t.Fatalf("stranger call: %v", err)
 	}
 }

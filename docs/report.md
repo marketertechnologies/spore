@@ -29,6 +29,8 @@ Content rules: no prompt text, no model output, no secret values. `detail` and `
 | `role.phase` | role-loop drive | the derived phase changed since the last drive (`fields.from`) |
 | `role.verdict` | role-loop drive | once per valid review file (reviewer, round, verdict, grade counts) |
 | `alert` | `spore hooks stop-failure` | any Claude Code `StopFailure` (`fields.error` is the kind) |
+| `sandbox.request` | `spore sandbox request`, fleet pass | an agent's sandbox change request was announced (`detail` is the change, `fields.id` the request) |
+| `sandbox.decision` | fleet pass | a request was approved or denied (`fields.status`, `fields.by`) |
 | `limit.resume.scheduled` | `spore hooks stop-failure`, role-loop stall check | a usage-limit resume was set (`fields.fire_at`, `reset` when the banner had one, `source` `reset` or `retry`) |
 | `limit.resume.fired` | reconcile pass | a due usage-limit resume ran (`fields.resumed`, `failed`, `panes`, `stuck`; detail `resumed`, `retry` or `gave up`) |
 | `reconcile.skipped` | reconcile pass, replenish hook | lock held, fleet disabled, or budget advice; at most once per hour per reason |
