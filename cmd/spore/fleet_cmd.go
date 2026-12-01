@@ -91,7 +91,8 @@ Subcommands:
                   else the cwd repo (a worktree resolves to its main repo).
   exit            Kill the tmux session this command runs in (a worker or
                   role pane's wrap-up step; the reconciler respawns it).
-                  Takes no arguments and refuses a coordinator session.
+                  Takes no arguments; refuses a coordinator session and a
+                  pane whose process is not above this command.
                   The sandbox floor runs it outside the pane's sandbox,
                   since the pane cannot reach the tmux socket.
 

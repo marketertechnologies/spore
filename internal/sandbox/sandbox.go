@@ -354,9 +354,26 @@ var hostSocketPaths = []string{
 // `tmux-<uid>` directory under $TMUX_TMPDIR or /tmp, and `-S` puts one
 // anywhere ($TMUX names it). A `tmux-*` directory is masked whole; any
 // other socket is masked as a file, so a socket in /tmp itself never
-// takes /tmp with it.
+// takes /tmp with it. The tmux directories are created (mode 0700, as
+// tmux itself does) when absent, so a pane spawned before any tmux
+// server ran on the host is still masked and the mask does not fail
+// open; a $TMUX_TMPDIR that the renderer does not see is still missed.
 func HostControlSockets() []string {
+	uid := os.Getuid()
+	tmuxDir := fmt.Sprintf("tmux-%d", uid)
+	ensureDir(filepath.Join("/tmp", tmuxDir))
+	if d := os.Getenv("TMUX_TMPDIR"); d != "" {
+		ensureDir(filepath.Join(d, tmuxDir))
+	}
 	return controlSockets(os.Getuid(), "/tmp", os.Getenv, hostSocketPaths)
+}
+
+// ensureDir creates dir (mode 0700) when its parent exists; errors are
+// ignored, the mask then covers what exists.
+func ensureDir(dir string) {
+	if _, err := os.Stat(filepath.Dir(dir)); err == nil {
+		_ = os.Mkdir(dir, 0o700)
+	}
 }
 
 func controlSockets(uid int, tmpRoot string, getenv func(string) string, fixed []string) []string {

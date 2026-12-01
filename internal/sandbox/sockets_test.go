@@ -98,3 +98,16 @@ func TestRefreshShellRendersCoordinatorKind(t *testing.T) {
 		t.Fatalf("RefreshShell = %q, want the --coordinator flag", got)
 	}
 }
+
+func TestEnsureDir(t *testing.T) {
+	tmp := t.TempDir()
+	ensureDir(filepath.Join(tmp, "tmux-1000"))
+	fi, err := os.Stat(filepath.Join(tmp, "tmux-1000"))
+	if err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("stat = %v, %v; want a 0700 directory", fi, err)
+	}
+	ensureDir(filepath.Join(tmp, "missing", "tmux-1000"))
+	if _, err := os.Stat(filepath.Join(tmp, "missing")); err == nil {
+		t.Fatal("ensureDir created a missing parent")
+	}
+}

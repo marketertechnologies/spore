@@ -423,18 +423,42 @@ if [ -n "$tmux_sock" ]; then
 	# A worker pane cannot reach tmux, so its wrap-up step is `spore fleet
 	# exit`, which the floor excludes from the sandbox: it must still kill
 	# the pane's own session.
-	TMUX_TMPDIR=$tmux_tmp tmux new-session -d -s spore/probe/exit-task 'sleep 3600'
-	exit_pane=$(tmux -S "$tmux_sock" display-message -p -t spore/probe/exit-task: '#{pane_id}')
-	probe_env=(TMUX_TMPDIR="$tmux_tmp" TMUX="$tmux_sock,1,0" TMUX_PANE="$exit_pane")
-	out=$(probe 120 0 'spore fleet exit')
+	# The claude run must be the scratch pane's own process (the command
+	# checks that the pane is an ancestor of it), so it starts from a
+	# script in the pane; the sleep keeps the session alive unless exit
+	# kills it. A second session is the victim: aiming TMUX_PANE at it from
+	# outside its process tree must not kill it.
+	exit_spec=$(python3 -I -c 'import json; print(json.dumps({"command": "spore fleet exit", "disable": False}))')
+	printf '%s\n' "$exit_spec" >"$work/exit.spec"
+	{
+		declare -p wt home spore port settings work
+		declare -f run_spec
+		echo 'probe_env=(TMUX_TMPDIR="$work/tmuxtmp" TMUX="$TMUX" TMUX_PANE="$TMUX_PANE")'
+		echo 'run_spec 120 "$(cat "$work/exit.spec")" >"$work/exit.out" 2>&1'
+		echo 'sleep 300'
+	} >"$work/exit-run.sh"
+	TMUX_TMPDIR=$tmux_tmp tmux new-session -d -s spore/probe/exit-task "bash $work/exit-run.sh"
+	TMUX_TMPDIR=$tmux_tmp tmux new-session -d -s spore/probe/victim 'sleep 3600'
+	victim_pane=$(tmux -S "$tmux_sock" display-message -p -t spore/probe/victim: '#{pane_id}')
+	probe_env=(TMUX_TMPDIR="$tmux_tmp" TMUX="$tmux_sock,1,0" TMUX_PANE="$victim_pane")
+	probe 120 0 'spore fleet exit' >"$work/spoof.out"
 	probe_env=()
-	sleep 1
+	for _ in $(seq 60); do
+		tmux -S "$tmux_sock" has-session -t =spore/probe/exit-task 2>/dev/null || break
+		sleep 1
+	done
+	out=$(cat "$work/exit.out" 2>/dev/null)
 	if grep -q 'Creating new namespace failed' <<<"$out"; then
 		report SKIP "spore fleet exit from a worker pane (nested bwrap cannot start; run outside a sandbox)" "$out"
 	elif ! tmux -S "$tmux_sock" has-session -t =spore/probe/exit-task 2>/dev/null; then
 		report PASS "spore fleet exit kills the pane's session" "$out"
 	else
 		report FAIL "spore fleet exit kills the pane's session" "$out"
+	fi
+	if tmux -S "$tmux_sock" has-session -t =spore/probe/victim 2>/dev/null; then
+		report PASS "spore fleet exit refuses another pane's session" "$(cat "$work/spoof.out")"
+	else
+		report FAIL "spore fleet exit refuses another pane's session" "$(cat "$work/spoof.out")"
 	fi
 fi
 out=$(probe 120 0 'spore fleet status; echo FLEET-STATUS-EXIT=$?')
