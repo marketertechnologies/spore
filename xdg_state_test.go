@@ -48,6 +48,8 @@ func TestStatePathsHonorXDGStateHome(t *testing.T) {
 		"internal/hooks/watchinbox.go": "WT_STATE (wt's layout) overrides it; wt does not read XDG_STATE_HOME",
 		"internal/sandbox/sandbox.go":  "the floor is rendered once into the host-wide managed drop-in, where no pane's XDG_STATE_HOME is known (see DefaultAllowWrite)",
 		"internal/infect/infect.go":    "provisions a fresh host's spore user, which has no XDG_STATE_HOME",
+		"internal/hooks/permissions.go": "deny rules rendered once into the host-wide managed drop-in, like the sandbox floor",
+		"internal/sandbox/policy.go":    "allow_write refusal patterns that mirror the floor's default-state-dir paths",
 		"cmd/spore/align_cmd.go":       "help text only; the path itself comes from align.Paths",
 	}
 	var bad []string

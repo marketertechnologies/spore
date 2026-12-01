@@ -15,6 +15,8 @@ import (
 	"github.com/versality/spore/internal/events"
 	"github.com/versality/spore/internal/fleet"
 	"github.com/versality/spore/internal/hooks"
+	"github.com/versality/spore/internal/sandbox"
+	"github.com/versality/spore/internal/secrets"
 	"github.com/versality/spore/internal/task"
 )
 
@@ -112,6 +114,7 @@ func runDoctor(args []string, stdout io.Writer) (int, error) {
 		Run:           doctorRun,
 		Render:        hooks.ManagedSettings,
 		FleetEnabled:  fleet.Enabled,
+		SandboxPolicy: doctorSandboxPolicy,
 	})
 	fails, warns := doctor.Counts(results)
 	if *asJSON {
@@ -206,4 +209,9 @@ func runDoctorMain(args []string) int {
 		fmt.Fprintln(os.Stderr, "spore doctor:", err)
 	}
 	return code
+}
+
+func doctorSandboxPolicy() (string, map[string]sandbox.Effective, error) {
+	rep, err := secrets.SandboxReport()
+	return rep.Error, rep.Projects, err
 }

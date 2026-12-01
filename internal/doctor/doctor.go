@@ -16,6 +16,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/versality/spore/internal/sandbox"
 )
 
 // VerifiedClaudeCode is the Claude Code version spore's hooks, deny
@@ -72,6 +74,9 @@ type Env struct {
 	Run          func(name string, args ...string) ([]byte, error)
 	Render       func(spore, hooksDir, marketplace string) ([]byte, error)
 	FleetEnabled func() (bool, error)
+	// SandboxPolicy reports every project's effective host sandbox
+	// policy: fileErr is set when the policy file is unreadable.
+	SandboxPolicy func() (fileErr string, projects map[string]sandbox.Effective, err error)
 }
 
 // Check runs every check in order.
@@ -90,6 +95,7 @@ func Check(env Env) []Result {
 	out = append(out, checkNpmrc(env))
 	out = append(out, checkBundleConfig(env))
 	out = append(out, checkKillSwitch(env))
+	out = append(out, checkSandboxPolicy(env))
 	return out
 }
 
@@ -690,5 +696,50 @@ func checkKillSwitch(env Env) Result {
 		return Result{"kill switch", Pass, "fleet enabled"}
 	default:
 		return Result{"kill switch", Warn, "fleet disabled: no workers spawn (spore fleet enable)"}
+	}
+}
+
+// checkSandboxPolicy fails when the host sandbox policy is unreadable
+// or holds values render drops (each such project runs with fewer
+// extras than approved), and warns for every project it turns the
+// sandbox off for.
+func checkSandboxPolicy(env Env) Result {
+	const name = "sandbox policy"
+	if env.SandboxPolicy == nil {
+		return Result{name, Skip, "no probe"}
+	}
+	fileErr, projects, err := env.SandboxPolicy()
+	switch {
+	case errors.Is(err, sandbox.ErrNoHostPolicy):
+		return Result{name, Skip, err.Error() + "; panes get the bare floor"}
+	case err != nil:
+		return Result{name, Warn, err.Error()}
+	case fileErr != "":
+		return Result{name, Fail, fileErr + "; every project gets the bare floor"}
+	}
+	names := make([]string, 0, len(projects))
+	for n := range projects {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	var problems, off []string
+	for _, n := range names {
+		e := projects[n]
+		for _, p := range e.Problems {
+			problems = append(problems, n+": "+p)
+		}
+		if !e.Enabled {
+			off = append(off, n)
+		}
+	}
+	switch {
+	case len(problems) > 0:
+		return Result{name, Fail, strings.Join(problems, "; ")}
+	case len(off) > 0:
+		return Result{name, Warn, "sandbox off (operator-approved) for " + strings.Join(off, ", ") + ": their agent Bash commands run unsandboxed"}
+	case len(names) == 0:
+		return Result{name, Pass, "no project entries: every pane gets the bare floor"}
+	default:
+		return Result{name, Pass, fmt.Sprintf("%d project(s), every value valid", len(names))}
 	}
 }

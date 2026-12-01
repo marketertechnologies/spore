@@ -106,6 +106,10 @@
       "Bash(git push * -f *)",
       "Bash(git push +*)",
       "Bash(git push * +*)",
+      "Read(~/.config/spore/**)",
+      "Read(~/.ssh/**)",
+      "Read(~/.local/state/spore/*/github-token.json)",
+      "Read(//var/lib/spore-secrets/**)",
       "Edit(//**/.git)",
       "Edit(//**/.git/**)",
       "Edit(//**/*.git/hooks/**)",
@@ -133,6 +137,9 @@
       "Edit(~/.gitconfig)",
       "Edit(~/.config/git/**)",
       "Edit(~/.config/systemd/user/**)",
+      "Edit(~/.config/systemd/user.control/**)",
+      "Edit(~/.config/systemd/user.attached/**)",
+      "Edit(~/.local/share/systemd/user/**)",
       "Edit(~/.config/environment.d/**)",
       "Edit(~/.huskyrc)",
       "Edit(~/.config/husky/**)",
@@ -142,7 +149,8 @@
       "Edit(~/.yarnrc.yml)",
       "Edit(~/.local/bin/**)",
       "Edit(~/.ssh/**)",
-      "Edit(~/.config/spore/**)"
+      "Edit(~/.config/spore/**)",
+      "Edit(~/.local/state/spore/*/github.toml)"
     ]
   },
   "sandbox": {

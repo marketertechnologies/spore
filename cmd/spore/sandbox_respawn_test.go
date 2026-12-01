@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -8,10 +9,11 @@ import (
 	"testing"
 
 	"github.com/versality/spore/internal/fleet"
+	"github.com/versality/spore/internal/sandbox"
+	"github.com/versality/spore/internal/secrets"
 )
 
 const (
-	staleSandbox = `{"sandbox":{"enabled":true,"failIfUnavailable":true}}`
 	staleRespawn = `{"sandbox":{"enabled":true,"failIfUnavailable":true,"network":{"allowedDomains":["old.example.com"]}}}`
 )
 
@@ -53,6 +55,60 @@ func settingsArg(t *testing.T, argsFile string) (string, bool) {
 	return "", false
 }
 
+// policyBroker serves a host sandbox policy over a test broker socket:
+// pp as root's project entry, or the raw file body when raw is set.
+// The socket sits in a short temp dir: a test name in the path can
+// pass the unix socket path limit.
+func policyBroker(t *testing.T, root string, pp *sandbox.ProjectPolicy, raw string) string {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := &secrets.Config{SecretsDir: filepath.Join(dir, "secrets"), StateDir: filepath.Join(dir, "state")}
+	s, err := secrets.NewServer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Log = &bytes.Buffer{}
+	p := filepath.Join(cfg.StateDir, sandbox.PolicyFileName)
+	switch {
+	case raw != "":
+		if err := os.WriteFile(p, []byte(raw), 0o640); err != nil {
+			t.Fatal(err)
+		}
+	case pp != nil:
+		pol := &sandbox.Policy{Projects: map[string]*sandbox.ProjectPolicy{filepath.Base(root): pp}}
+		if err := sandbox.WritePolicy(p, pol); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sockDir, err := os.MkdirTemp("", "sb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "b.sock")
+	l, err := secrets.Listen(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go s.Serve(l)
+	return sock
+}
+
+// floorWith is the pane JSON a project gets under home: the given
+// "network" or "" plus its literal github.toml denyWrite.
+func floorWith(home, root, network string) string {
+	js := `{"sandbox":{"enabled":true,"failIfUnavailable":true,"filesystem":{"denyWrite":["` + home + `/.local/state/spore/` + filepath.Base(root) + `/github.toml"]}`
+	if network != "" {
+		js += `,"network":` + network
+	}
+	return js + `}}`
+}
+
+var pkgDomain = &sandbox.ProjectPolicy{AllowDomains: []sandbox.Extra{{Value: "pkg.example.com"}}}
+
+var disabled = &sandbox.ProjectPolicy{Disabled: &sandbox.Approval{ApprovedBy: "root"}}
+
 func writeSporeToml(t *testing.T, root, body string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(root, "spore.toml"), []byte(body), 0o644); err != nil {
@@ -62,18 +118,26 @@ func writeSporeToml(t *testing.T, root, body string) {
 
 // The token-monitor handover respawns the coordinator inside its
 // session, whose SPORE_SANDBOX_SETTINGS dates from session creation;
-// the launch must use the current spore.toml instead.
+// the launch must render the current host policy instead. spore.toml
+// [sandbox] is advisory: an agent's edit there changes nothing.
 func TestCoordinatorRespawnRendersCurrentSandbox(t *testing.T) {
 	cases := []struct {
 		name, toml string
-		want       string
+		policy     *sandbox.ProjectPolicy
+		raw        string
+		network    string
 		wantFlag   bool
+		keepStale  bool
 	}{
-		{"new allow_domains", "[sandbox]\nallow_domains = [\"pkg.example.com\"]\n",
-			`{"sandbox":{"enabled":true,"failIfUnavailable":true,"network":{"allowedDomains":["pkg.example.com"]}}}`, true},
-		{"opted out", "[sandbox]\nenabled = false\n", "", false},
-		{"broken section fails closed", "[sandbox]\nallow_domain = [\"x\"]\n", staleSandbox, true},
-		{"no spore.toml keeps the session value", "", staleRespawn, true},
+		{name: "new allow_domains", toml: "[sandbox]\nallow_domains = [\"pkg.example.com\"]\n", policy: pkgDomain,
+			network: `{"allowedDomains":["pkg.example.com"]}`, wantFlag: true},
+		{name: "toml opt-out is advisory", toml: "[sandbox]\nenabled = false\nexcluded_commands = [\"bash *\"]\n", policy: pkgDomain,
+			network: `{"allowedDomains":["pkg.example.com"]}`, wantFlag: true},
+		{name: "host opt-out", toml: "[sandbox]\nenabled = false\n", policy: disabled},
+		{name: "broken policy fails closed", toml: "[sandbox]\n", raw: "{broken", wantFlag: true},
+		{name: "broken section still renders the policy", toml: "[sandbox]\nallow_domain = [\"x\"]\n", policy: pkgDomain,
+			network: `{"allowedDomains":["pkg.example.com"]}`, wantFlag: true},
+		{name: "no spore.toml keeps the session value", wantFlag: true, keepStale: true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -81,6 +145,8 @@ func TestCoordinatorRespawnRendersCurrentSandbox(t *testing.T) {
 			if c.toml != "" {
 				writeSporeToml(t, root, c.toml)
 			}
+			sock := policyBroker(t, root, c.policy, c.raw)
+			home := t.TempDir()
 			bin, argsFile := launchBin(t)
 			t.Setenv(fleet.CoordinatorAgentEnv, filepath.Join(bin, "claude"))
 			t.Setenv("SPORE_COORDINATOR_ROLE", filepath.Join(root, "no-role.md"))
@@ -88,7 +154,7 @@ func TestCoordinatorRespawnRendersCurrentSandbox(t *testing.T) {
 			t.Setenv("SPORE_COORDINATOR_EFFORT", "")
 			cmd := exec.Command("sh", "-c", fleet.CoordinatorRespawnShell(root))
 			cmd.Dir = root
-			cmd.Env = []string{"PATH=" + bin + ":" + os.Getenv("PATH"), "HOME=" + t.TempDir(), "SPORE_SANDBOX_SETTINGS=" + staleRespawn}
+			cmd.Env = []string{"PATH=" + bin + ":" + os.Getenv("PATH"), "HOME=" + home, "SPORE_SECRETS_SOCKET=" + sock, "SPORE_SANDBOX_SETTINGS=" + staleRespawn}
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("respawn command: %v: %s", err, out)
@@ -96,9 +162,16 @@ func TestCoordinatorRespawnRendersCurrentSandbox(t *testing.T) {
 			if len(out) != 0 {
 				t.Errorf("respawn command printed %q; the refresh must be silent", out)
 			}
+			want := ""
+			switch {
+			case c.keepStale:
+				want = staleRespawn
+			case c.wantFlag:
+				want = floorWith(home, root, c.network)
+			}
 			got, ok := settingsArg(t, argsFile)
-			if ok != c.wantFlag || got != c.want {
-				t.Errorf("--settings = %q (passed %v), want %q (passed %v)", got, ok, c.want, c.wantFlag)
+			if ok != c.wantFlag || got != want {
+				t.Errorf("--settings = %q (passed %v), want %q (passed %v)", got, ok, want, c.wantFlag)
 			}
 		})
 	}
@@ -106,20 +179,55 @@ func TestCoordinatorRespawnRendersCurrentSandbox(t *testing.T) {
 
 func TestSandboxPaneSettingsFailsClosed(t *testing.T) {
 	root := t.TempDir()
-	writeSporeToml(t, root, "[sandbox]\nenabled = maybe\n")
+	writeSporeToml(t, root, "[sandbox]\nallow_domains = [\"pkg.example.com\"]\n")
+	home := t.TempDir()
 	bin, _ := launchBin(t)
 	cmd := exec.Command(filepath.Join(bin, "spore"), "sandbox", "pane-settings", "--project", root)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "SPORE_SECRETS_SOCKET=" + policyBroker(t, root, nil, `{"version":9}`)}
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("pane-settings: %v: %s", err, stderr.String())
 	}
-	if got := strings.TrimSpace(string(out)); got != staleSandbox {
-		t.Errorf("stdout = %q, want %q", got, staleSandbox)
+	if got, want := strings.TrimSpace(string(out)), floorWith(home, root, ""); got != want {
+		t.Errorf("stdout = %q, want %q", got, want)
 	}
-	if !strings.Contains(stderr.String(), "sandbox stays on") {
-		t.Errorf("stderr = %q, want a warning", stderr.String())
+	if !strings.Contains(stderr.String(), "every project gets the floor") || !strings.Contains(stderr.String(), "differs from the host policy") {
+		t.Errorf("stderr = %q, want the policy error and the toml difference", stderr.String())
+	}
+}
+
+// A stand-in broker cannot widen a pane: the client re-validates.
+func TestSandboxSettingsRecheck(t *testing.T) {
+	root := t.TempDir()
+	writeSporeToml(t, root, "")
+	home := t.TempDir()
+	bin, _ := launchBin(t)
+	pp := &sandbox.ProjectPolicy{AllowDomains: []sandbox.Extra{{Value: "*"}}, ExcludedCommands: []sandbox.Extra{{Value: "bash *"}}}
+	cmd := exec.Command(filepath.Join(bin, "spore"), "sandbox", "settings", "--project", root)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "SPORE_SECRETS_SOCKET=" + policyBroker(t, root, pp, "")}
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.TrimSpace(string(out)), floorWith(home, root, ""); got != want {
+		t.Errorf("stdout = %q, want %q", got, want)
+	}
+}
+
+func TestSandboxImportNeedsBroker(t *testing.T) {
+	root := t.TempDir()
+	writeSporeToml(t, root, "[sandbox]\nallow_domains = [\"pkg.example.com\"]\n")
+	t.Setenv("SPORE_SECRETS_SOCKET", filepath.Join(t.TempDir(), "none.sock"))
+	code, _, errOut := captureFn(t, func() int { return runSandbox([]string{"import", "--project", root}) })
+	if code != 1 || !strings.Contains(errOut, "not available") {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	t.Setenv("SPORE_SECRETS_SOCKET", policyBroker(t, root, nil, ""))
+	code, _, errOut = captureFn(t, func() int { return runSandbox([]string{"import", "--project", root}) })
+	if os.Getuid() != 0 && (code != 1 || !strings.Contains(errOut, "only root or the pilot group")) {
+		t.Fatalf("agent-uid import: exit %d: %s", code, errOut)
 	}
 }
 
@@ -145,25 +253,32 @@ func TestCoordinatorLaunchShimRendersCurrentSandbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	cases := []struct {
-		name, toml string
-		want       string
-		wantFlag   bool
+		name     string
+		policy   *sandbox.ProjectPolicy
+		raw      string
+		network  string
+		wantFlag bool
 	}{
-		{"new allow_domains", "[sandbox]\nallow_domains = [\"pkg.example.com\"]\n",
-			`{"sandbox":{"enabled":true,"failIfUnavailable":true,"network":{"allowedDomains":["pkg.example.com"]}}}`, true},
-		{"opted out", "[sandbox]\nenabled = false\n", "", false},
-		{"broken section fails closed", "[sandbox]\nenabled = maybe\n", staleSandbox, true},
+		{name: "new allow_domains", policy: pkgDomain, network: `{"allowedDomains":["pkg.example.com"]}`, wantFlag: true},
+		{name: "host opt-out", policy: disabled},
+		{name: "broken policy fails closed", raw: "{", wantFlag: true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			root := t.TempDir()
-			writeSporeToml(t, root, c.toml)
+			writeSporeToml(t, root, "[sandbox]\nenabled = false\n")
+			home := t.TempDir()
+			want := ""
+			if c.wantFlag {
+				want = floorWith(home, root, c.network)
+			}
 			bin, argsFile := launchBin(t)
 			cmd := exec.Command(bash, shim)
 			cmd.Dir = t.TempDir()
 			cmd.Env = []string{
 				"PATH=" + bin + ":" + os.Getenv("PATH"),
-				"HOME=" + t.TempDir(),
+				"HOME=" + home,
+				"SPORE_SECRETS_SOCKET=" + policyBroker(t, root, c.policy, c.raw),
 				"SPORE_PROJECT_ROOT=" + root,
 				"SPORE_COORDINATOR_ROLE_SHARED=" + filepath.Join(root, "none"),
 				"SPORE_SANDBOX_SETTINGS=" + `{"sandbox":{"enabled":true,"failIfUnavailable":true,"network":{"allowedDomains":["old.example.com"]}}}`,
@@ -172,8 +287,8 @@ func TestCoordinatorLaunchShimRendersCurrentSandbox(t *testing.T) {
 				t.Fatalf("shim: %v: %s", err, out)
 			}
 			got, ok := settingsArg(t, argsFile)
-			if ok != c.wantFlag || got != c.want {
-				t.Errorf("--settings = %q (passed %v), want %q (passed %v)", got, ok, c.want, c.wantFlag)
+			if ok != c.wantFlag || got != want {
+				t.Errorf("--settings = %q (passed %v), want %q (passed %v)", got, ok, want, c.wantFlag)
 			}
 		})
 	}

@@ -1,12 +1,14 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
 
 	"github.com/versality/spore/internal/sandbox"
+	"github.com/versality/spore/internal/secrets"
 )
 
 const sandboxUsage = `spore sandbox - Claude Code sandbox settings for spore panes
@@ -14,26 +16,36 @@ const sandboxUsage = `spore sandbox - Claude Code sandbox settings for spore pan
 Usage:
   spore sandbox settings [--project DIR]
   spore sandbox pane-settings [--project DIR]
+  spore sandbox import --project DIR [--disable]
   spore sandbox prepare [DIR]
 
 Subcommands:
   settings  Print the --settings JSON spore passes to the project's panes
             (via $SPORE_SANDBOX_SETTINGS): sandbox.enabled plus the
-            spore.toml [sandbox] extras. Prints nothing when the project
-            set enabled = false. The host-wide floor is in the managed
-            drop-in (spore hooks settings --managed).
+            project's extras from the host sandbox policy. Prints
+            nothing when the policy turns the sandbox off. Problems
+            (dropped values, a spore.toml [sandbox] that differs from
+            the policy) go to stderr. The host-wide floor is in the
+            managed drop-in (spore hooks settings --managed).
   pane-settings
-            What a pane launches with: like settings, but a broken
-            [sandbox] section fails closed (warning on stderr, prints
-            the sandbox on with no extras, exits 0), it exits 1 when
-            DIR has no spore.toml, and it prepares DIR's checkout
-            like prepare. Coordinator launches run it at exec time
-            so a respawn picks up spore.toml changes.
+            What a pane launches with: like settings, but it exits 1
+            when DIR has no spore.toml, and it prepares DIR's checkout
+            like prepare.
+            Coordinator launches run it at exec time so a respawn picks
+            up policy changes.
+  import    Copy DIR's spore.toml [sandbox] section into the host
+            policy, held by the secrets broker. Root or the pilot group
+            only (sudo spore sandbox import ...). Every value is
+            validated; a wildcard domain, a shell or interpreter in
+            excluded_commands or a protected allow_write path refuses
+            the whole import. enabled = false needs --disable.
   prepare   Add the sandbox placeholder names to the checkout's
             info/exclude and create an empty .gitmodules when missing
             (default DIR: the current directory). Spawns do this already.
 
-See docs/sandbox.md.
+spore.toml [sandbox] is advisory: panes render from the host policy
+only, so an agent editing spore.toml changes nothing until an operator
+imports it. See docs/sandbox.md.
 `
 
 func runSandbox(args []string) int {
@@ -51,15 +63,9 @@ func runSandbox(args []string) int {
 		if err := fs.Parse(args[1:]); err != nil {
 			return 2
 		}
-		c, err := sandbox.Load(*project)
+		js, err := sandbox.PaneJSON(*project)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "spore sandbox: %v\n", err)
-			return 1
-		}
-		js, err := sandbox.PaneSettings(c)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "spore sandbox: %v\n", err)
-			return 1
+			fmt.Fprintf(os.Stderr, "spore sandbox: %s: %v\n", *project, err)
 		}
 		if js != "" {
 			fmt.Println(js)
@@ -76,12 +82,8 @@ func runSandbox(args []string) int {
 			return 1
 		}
 		js, err := sandbox.PaneJSON(*project)
-		if err != nil && js == "" {
-			fmt.Fprintf(os.Stderr, "spore sandbox: %v\n", err)
-			return 1
-		}
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "spore sandbox: %s: %v (sandbox stays on without project extras)\n", *project, err)
+			fmt.Fprintf(os.Stderr, "spore sandbox: %s: %v\n", *project, err)
 		}
 		if js != "" {
 			if err := sandbox.PrepareCheckout(*project); err != nil {
@@ -90,6 +92,8 @@ func runSandbox(args []string) int {
 			fmt.Println(js)
 		}
 		return 0
+	case "import":
+		return runSandboxImport(args[1:])
 	case "prepare":
 		dir := "."
 		if len(args) > 2 {
@@ -108,4 +112,40 @@ func runSandbox(args []string) int {
 		fmt.Fprintf(os.Stderr, "spore sandbox: unknown subcommand %q\n\n%s", args[0], sandboxUsage)
 		return 2
 	}
+}
+
+func runSandboxImport(args []string) int {
+	fs := flag.NewFlagSet("sandbox import", flag.ContinueOnError)
+	project := fs.String("project", "", "project root whose spore.toml [sandbox] to import")
+	disable := fs.Bool("disable", false, "approve enabled = false (the project's panes run unsandboxed)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *project == "" || fs.NArg() > 0 {
+		fmt.Fprint(os.Stderr, sandboxUsage)
+		return 2
+	}
+	c, err := sandbox.Load(*project)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "spore sandbox import: %v\n", err)
+		return 1
+	}
+	name, err := sandbox.ProjectName(*project)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "spore sandbox import: %v\n", err)
+		return 1
+	}
+	if !secrets.Available() {
+		fmt.Fprintf(os.Stderr, "spore sandbox import: %v (the host sandbox policy lives in the broker)\n", secrets.ErrUnavailable)
+		return 1
+	}
+	out, e, err := secrets.SandboxImport(name, sandbox.ImportRequest{Config: c, Disable: *disable})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "spore sandbox import: %v\n", err)
+		return 1
+	}
+	fmt.Print(out)
+	b, _ := json.Marshal(e)
+	fmt.Println(string(b))
+	return 0
 }

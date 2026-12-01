@@ -6,10 +6,12 @@ package sandbox
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/versality/spore/internal/sporetoml"
@@ -23,7 +25,7 @@ import (
 const EnvVar = "SPORE_SANDBOX_SETTINGS"
 
 // DefaultDomains is what sandboxed commands on every spore host may
-// reach. A project adds more with [sandbox] allow_domains.
+// reach. The host policy adds more per project.
 var DefaultDomains = []string{
 	"api.anthropic.com",
 	"github.com",
@@ -47,7 +49,7 @@ var DefaultDomains = []string{
 // commands write. These floor paths assume the default state dir: the
 // floor is rendered once into the host-wide managed drop-in, which
 // cannot see a pane's XDG_STATE_HOME. A host that sets XDG_STATE_HOME
-// adds its state dir through spore.toml [sandbox] allow_write and a
+// adds its state dir through the host policy's allow_write and a
 // Read(...) deny rule for its github-token.json files.
 var DefaultAllowWrite = []string{
 	"~/.cache",
@@ -69,7 +71,8 @@ var DefaultDenyRead = []string{
 }
 
 // DefaultDenyWrite stops a sandboxed command repointing the GitHub App
-// config that the unsandboxed `spore gh` later loads.
+// config that the unsandboxed `spore gh` later loads. The runtime skips
+// this glob on Linux, so panes also carry GithubTomlPaths.
 var DefaultDenyWrite = []string{
 	"~/.local/state/spore/*/github.toml",
 }
@@ -81,8 +84,8 @@ var DefaultExcluded = []string{"spore gh *"}
 
 // Managed is the sandbox block of the managed drop-in. It leaves
 // `enabled` unset, so the sandbox is off for sessions spore did not
-// launch and a project can opt out; every key here is a floor no lower
-// settings tier can lift. Fields are in JSON key order.
+// launch and the host policy can opt a project out; every key here is
+// a floor no lower settings tier can lift. Fields are in JSON key order.
 type Managed struct {
 	AllowUnsandboxedCommands bool       `json:"allowUnsandboxedCommands"`
 	ExcludedCommands         []string   `json:"excludedCommands"`
@@ -124,7 +127,8 @@ func ManagedBlock() *Managed {
 	}
 }
 
-// Config is the [sandbox] section of a project's spore.toml.
+// Config is a set of sandbox extras: a project's spore.toml [sandbox]
+// section (advisory only) or a host policy entry resolved for a pane.
 type Config struct {
 	Enabled          bool
 	AllowDomains     []string
@@ -133,7 +137,10 @@ type Config struct {
 }
 
 // Load reads [sandbox] from <projectRoot>/spore.toml. A missing file or
-// section yields the sandbox on with no project extras.
+// section yields the sandbox on with no extras. The section is
+// advisory: panes render from the host policy (HostPolicy), and
+// `spore sandbox import` copies the section there on an operator's
+// say-so.
 func Load(projectRoot string) (Config, error) {
 	c := Config{Enabled: true}
 	entries, err := sporetoml.ReadSection(projectRoot, "sandbox")
@@ -166,6 +173,76 @@ func Load(projectRoot string) (Config, error) {
 	return c, nil
 }
 
+// ErrNoHostPolicy means this host has no host policy source (no
+// secrets broker): panes get the floor.
+var ErrNoHostPolicy = errors.New("no host sandbox policy on this host (it needs the secrets broker)")
+
+// HostPolicy fetches a project's effective host policy entry by
+// project name. The secrets package sets it (a broker round trip); nil
+// means no source, as in tests that do not link the broker client.
+var HostPolicy func(project string) (Effective, error)
+
+// ProjectName is the name the host policy keys projectRoot by: the
+// base name of its main checkout, so a linked worktree resolves to its
+// project.
+func ProjectName(projectRoot string) (string, error) {
+	abs, err := filepath.Abs(projectRoot)
+	if err != nil {
+		return "", fmt.Errorf("sandbox: %w", err)
+	}
+	if out, err := exec.Command("git", "-C", abs, "rev-parse", "--path-format=absolute", "--git-common-dir").Output(); err == nil {
+		if common := strings.TrimSpace(string(out)); common != "" {
+			abs = filepath.Dir(common)
+		}
+	}
+	name := filepath.Base(abs)
+	if !ValidProjectName(name) {
+		return "", fmt.Errorf("sandbox: bad project name %q", name)
+	}
+	return name, nil
+}
+
+// Resolve returns the host policy entry projectRoot's panes get. It
+// fails closed: with no source, a broken policy or a failed fetch it
+// returns the floor. The error is for the caller to report: a fetch
+// failure, values the policy dropped, or a spore.toml [sandbox]
+// section that differs from what the pane gets.
+func Resolve(projectRoot string) (Effective, error) {
+	toml, tomlErr := Load(projectRoot)
+	name, err := ProjectName(projectRoot)
+	if err != nil {
+		return Floor(), err
+	}
+	e := Floor()
+	if HostPolicy == nil {
+		err = ErrNoHostPolicy
+	} else {
+		var got Effective
+		if got, err = HostPolicy(name); err == nil {
+			home, _ := os.UserHomeDir()
+			e = got.Recheck(home)
+		}
+	}
+	var msgs []string
+	if err != nil && !errors.Is(err, ErrNoHostPolicy) {
+		msgs = append(msgs, err.Error()+"; sandbox on without extras")
+	}
+	msgs = append(msgs, e.Problems...)
+	if tomlErr != nil {
+		msgs = append(msgs, tomlErr.Error())
+	} else if d := Differences(toml, e); len(d) > 0 {
+		why := "differs from the host policy"
+		if errors.Is(err, ErrNoHostPolicy) {
+			why = "has no effect: " + ErrNoHostPolicy.Error()
+		}
+		msgs = append(msgs, fmt.Sprintf("spore.toml [sandbox] %s (%s); it is advisory, the operator imports it with `spore sandbox import --project %s`", why, strings.Join(d, "; "), projectRoot))
+	}
+	if len(msgs) == 0 {
+		return e, nil
+	}
+	return e, errors.New(strings.Join(msgs, "; "))
+}
+
 type paneTop struct {
 	Sandbox paneSandbox `json:"sandbox"`
 }
@@ -179,17 +256,18 @@ type paneSandbox struct {
 	Network           *Network    `json:"network,omitempty"`
 }
 
-// PaneSettings renders the `--settings` JSON for a pane of a project
-// with config c, or "" when the project opted out. Flag settings sit
-// above user and project settings, and strictAllowlist ignores
-// project-tier domains, so the project extras ride here.
-func PaneSettings(c Config) (string, error) {
+// PaneSettings renders the `--settings` JSON for a pane with extras c
+// and the literal denyWrite paths, or "" when c turns the sandbox off.
+// Flag settings sit above user and project settings, and
+// strictAllowlist ignores project-tier domains, so the extras ride
+// here.
+func PaneSettings(c Config, denyWrite []string) (string, error) {
 	if !c.Enabled {
 		return "", nil
 	}
 	s := paneSandbox{Enabled: true, FailIfUnavailable: true, ExcludedCommands: c.ExcludedCommands}
-	if len(c.AllowWrite) > 0 {
-		s.Filesystem = &Filesystem{AllowWrite: c.AllowWrite}
+	if len(c.AllowWrite) > 0 || len(denyWrite) > 0 {
+		s.Filesystem = &Filesystem{AllowWrite: c.AllowWrite, DenyWrite: denyWrite}
 	}
 	if len(c.AllowDomains) > 0 {
 		s.Network = &Network{AllowedDomains: c.AllowDomains}
@@ -201,21 +279,51 @@ func PaneSettings(c Config) (string, error) {
 	return string(b), nil
 }
 
-// PaneJSON renders the pane settings of projectRoot, "" when the
-// project opted out. A broken [sandbox] section fails closed: the JSON
-// keeps the sandbox on with no extras, and the load error is returned
-// for the caller to report. An error with "" JSON means rendering
-// itself failed.
-func PaneJSON(projectRoot string) (string, error) {
-	c, loadErr := Load(projectRoot)
-	if loadErr != nil {
-		c = Config{Enabled: true}
+// GithubTomlPaths lists, as literal paths, every project's github.toml
+// under the spore state dir plus project's own (which may not exist
+// yet). The floor's glob entry is dropped on Linux, where the sandbox
+// runtime skips write globs, so panes carry these instead.
+func GithubTomlPaths(project string) []string {
+	base := os.Getenv("XDG_STATE_HOME")
+	if base == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil
+		}
+		base = filepath.Join(home, ".local", "state")
 	}
-	js, err := PaneSettings(c)
+	base = filepath.Join(base, "spore")
+	seen := map[string]bool{}
+	var out []string
+	add := func(p string) {
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	if project != "" {
+		add(filepath.Join(base, project, "github.toml"))
+	}
+	matches, _ := filepath.Glob(filepath.Join(base, "*", "github.toml"))
+	sort.Strings(matches)
+	for _, m := range matches {
+		add(m)
+	}
+	return out
+}
+
+// PaneJSON renders the pane settings of projectRoot from the host
+// policy, "" when the policy turns the sandbox off. Resolve's error is
+// returned alongside the JSON for the caller to report; an error with
+// "" JSON and the sandbox on means rendering itself failed.
+func PaneJSON(projectRoot string) (string, error) {
+	e, resolveErr := Resolve(projectRoot)
+	name, _ := ProjectName(projectRoot)
+	js, err := PaneSettings(e.Config(), GithubTomlPaths(name))
 	if err != nil {
 		return "", err
 	}
-	return js, loadErr
+	return js, resolveErr
 }
 
 // PaneEnv returns the `-e NAME=VALUE` tmux arguments that carry the
@@ -230,11 +338,11 @@ func PaneEnv(projectRoot string) ([]string, error) {
 }
 
 // RefreshShell is a POSIX shell prelude that re-renders EnvVar from
-// projectRoot's spore.toml at exec time, so a pane respawned inside an
-// existing tmux session does not reuse the value the session was
-// created with. It leaves the inherited value alone when spore is not
-// on PATH or cannot render (an older spore without the subcommand, no
-// spore.toml), and clears it when the project opted out. stderr is
+// the host policy at exec time, so a pane respawned inside an existing
+// tmux session does not reuse the value the session was created with.
+// It leaves the inherited value alone when spore is not on PATH or
+// cannot render (an older spore without the subcommand, no
+// spore.toml), and clears it when the policy turns the sandbox off. stderr is
 // dropped: the agent takes the pane over right away.
 func RefreshShell(projectRoot string) string {
 	return `if command -v spore >/dev/null 2>&1 && _spore_sb=$(spore sandbox pane-settings --project ` +
