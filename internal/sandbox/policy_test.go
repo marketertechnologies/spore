@@ -12,12 +12,13 @@ import (
 const home = "/home/agent"
 
 func TestValidateDomain(t *testing.T) {
-	for _, ok := range []string{"rubygems.pkg.github.com", "npm.pkg.github.com", "*.example.org", "a-b.co.uk", "10.0.0.1"} {
+	for _, ok := range []string{"rubygems.pkg.github.com", "npm.pkg.github.com", "*.example.org", "a-b.co.uk", "10.0.0.1", "bucket.s3.amazonaws.com", "me.github.io", "*.pkg.github.com"} {
 		if err := ValidateDomain(ok); err != nil {
 			t.Errorf("%q refused: %v", ok, err)
 		}
 	}
-	for _, bad := range []string{"*", "*.*", "*.com", "com", "localhost", "", "ex*.com", "a.*.com", "Example.com", "a..com", "-a.com", "a.com:443", "a.com/x"} {
+	for _, bad := range []string{"*", "*.*", "*.com", "com", "localhost", "", "ex*.com", "a.*.com", "Example.com", "a..com", "-a.com", "a.com:443", "a.com/x",
+		"*.co.uk", "*.com.au", "*.github.io", "*.amazonaws.com", "*.s3.amazonaws.com", "*.vercel.app", "*.cloudfront.net", "*.eu-west-1.amazonaws.com"} {
 		if err := ValidateDomain(bad); err == nil {
 			t.Errorf("%q accepted", bad)
 		}
@@ -30,7 +31,7 @@ func TestValidateExcluded(t *testing.T) {
 			t.Errorf("%q refused: %v", ok, err)
 		}
 	}
-	for _, bad := range []string{"bash *", "sh -c *", "/bin/zsh", "env *", "python3 *", "python3.12 x", "python *", "node *", "perl *", "ruby *", "nix *", "nix-shell *", "sudo *", "* *", "*", "", "FOO=1 x", "xargs *", "tmux *", "/usr/bin/env python3"} {
+	for _, bad := range []string{"bash *", "sh -c *", "/bin/zsh", "env *", "python3 *", "python3.12 x", "python *", "node *", "perl *", "ruby *", "nix *", "nix-shell *", "sudo *", "* *", "*", "", "FOO=1 x", "xargs *", "tmux *", "/usr/bin/env python3", "less *", "man *", "gcc *", "java -jar x"} {
 		if err := ValidateExcluded(bad); err == nil {
 			t.Errorf("%q accepted", bad)
 		}
@@ -51,6 +52,14 @@ func TestValidateWritePath(t *testing.T) {
 	} {
 		if err := ValidateWritePath(bad, home); err == nil {
 			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+func TestValidateWritePathUnknownHome(t *testing.T) {
+	for _, w := range []string{"/home/agent/.ssh", "/home/agent/.claude", "~/.bundle", "/tmp/x"} {
+		if err := ValidateWritePath(w, ""); err == nil {
+			t.Errorf("%q accepted with no home", w)
 		}
 	}
 }

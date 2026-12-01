@@ -305,9 +305,44 @@ func ValidateConfig(c Config, home string) []string {
 
 var labelRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
+// sharedSuffixes are hosts under which strangers register names or
+// buckets, so "*." in front of one (or of a name under one) lets the
+// sandbox reach any tenant. A floor, not the public suffix list.
+var sharedSuffixes = []string{
+	"github.io", "githubusercontent.com", "gitlab.io", "bitbucket.io", "amazonaws.com",
+	"cloudfront.net", "vercel.app", "now.sh", "netlify.app", "herokuapp.com", "pages.dev",
+	"workers.dev", "appspot.com", "web.app", "firebaseapp.com", "azurewebsites.net",
+	"azureedge.net", "blob.core.windows.net", "googleusercontent.com", "storage.googleapis.com",
+	"r2.dev", "onrender.com", "fly.dev", "glitch.me", "repl.co", "replit.app", "ngrok.io",
+	"ngrok-free.app", "trycloudflare.com", "surge.sh", "render.com", "railway.app",
+	"digitaloceanspaces.com", "backblazeb2.com", "supabase.co", "s3.amazonaws.com",
+}
+
+var ccSecondLevel = map[string]bool{
+	"co": true, "com": true, "org": true, "net": true, "gov": true, "edu": true, "ac": true,
+	"or": true, "ne": true, "go": true, "gob": true, "mil": true, "nom": true, "ltd": true, "plc": true,
+}
+
+// publicSuffixLike reports whether a wildcard over host would span
+// unrelated parties: a country-code second level ("co.uk") or a shared
+// hosting suffix.
+func publicSuffixLike(host string) bool {
+	labels := strings.Split(host, ".")
+	if n := len(labels); n == 2 && len(labels[1]) == 2 && ccSecondLevel[labels[0]] {
+		return true
+	}
+	for _, s := range sharedSuffixes {
+		if host == s || strings.HasSuffix(host, "."+s) {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidateDomain accepts a hostname with at least two labels, or
 // "*." in front of one; a bare "*", a wildcard TLD ("*.com") and a
-// single label ("com", "localhost") are refused.
+// single label ("com", "localhost") are refused, and so is "*." over a
+// country-code second level or a shared hosting suffix.
 func ValidateDomain(d string) error {
 	host := strings.TrimPrefix(d, "*.")
 	if host == "" || strings.ContainsAny(host, "*?") {
@@ -325,13 +360,18 @@ func ValidateDomain(d string) error {
 			return fmt.Errorf("bad label %q", l)
 		}
 	}
+	if host != d && publicSuffixLike(host) {
+		return errors.New("wildcard over a public or shared hosting suffix")
+	}
 	return nil
 }
 
 // launchers are programs that can run an arbitrary command or
 // project-controlled code, so excluding them from the sandbox excludes
 // everything. The list is a floor, not a proof: every exclusion is a
-// hole. Globs are path.Match patterns on the program's base name.
+// hole. Globs are path.Match patterns on the program's base name, so a
+// renamed or copied binary is not caught and the list misses programs
+// that can be made to run code (curl -K, tar and zip hooks, pagers).
 var launchers = []string{
 	"sh", "bash", "dash", "zsh", "ksh", "mksh", "ash", "csh", "tcsh", "fish", "busybox",
 	"env", "sudo", "doas", "su", "runuser", "pkexec", "nohup", "setsid", "timeout", "nice",
@@ -343,7 +383,8 @@ var launchers = []string{
 	"ltrace", "nix", "nix-shell", "nix-build", "nix-instantiate", "nix-env", "direnv",
 	"docker", "podman", "ssh", "tmux", "screen", "systemd-run", "bwrap", "make", "just",
 	"npm", "yarn", "pnpm", "go", "cargo", "bundle", "rake", "git", "sed", "tar", "rsync",
-	"vi", "vim", "nvim", "emacs",
+	"vi", "vim", "nvim", "emacs", "ex", "view", "ed", "less", "more", "man", "gh", "java",
+	"gcc", "g++", "cc", "c++", "ld", "ld.so", "ld-linux*", "zip",
 }
 
 // ValidateExcluded refuses an excludedCommands pattern whose program
@@ -393,15 +434,15 @@ var protectedPaths = []string{
 // ValidateWritePath accepts an absolute or "~/" path with no glob,
 // no ".." and no overlap with protectedPaths.
 func ValidateWritePath(w, home string) error {
+	if home == "" {
+		return errors.New("agent home unknown, cannot check the protected paths")
+	}
 	if strings.ContainsAny(w, "*?[") {
 		return errors.New("glob (the sandbox drops write globs on Linux)")
 	}
 	var abs string
 	switch {
 	case w == "~" || strings.HasPrefix(w, "~/"):
-		if home == "" {
-			return errors.New("no home dir to resolve ~")
-		}
 		abs = home + w[1:]
 	case strings.HasPrefix(w, "/"):
 		abs = w
@@ -417,9 +458,6 @@ func ValidateWritePath(w, home string) error {
 	for _, p := range protectedPaths {
 		pa := p
 		if strings.HasPrefix(p, "~/") {
-			if home == "" {
-				continue
-			}
 			pa = home + p[1:]
 		}
 		if overlaps(abs, pa) {

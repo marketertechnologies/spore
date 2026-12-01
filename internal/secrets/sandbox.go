@@ -85,16 +85,14 @@ func (s *Server) sandboxImport(c Caller, req Request) Response {
 }
 
 // policySocket is the broker socket the sandbox policy is fetched
-// from. SPORE_SECRETS_SOCKET is ignored on a host with the broker
-// config installed: an agent must not point its spawns at a stand-in
-// broker that serves a wider policy.
+// from. Outside a test binary $SPORE_SECRETS_SOCKET is ignored: an
+// agent must not point its spawns at a stand-in broker that answers
+// enabled:false.
 func policySocket() string {
-	if os.Getenv("SPORE_SECRETS_SOCKET") != "" && !testing.Testing() {
-		if _, err := os.Stat(DefaultConfigPath); err == nil {
-			return DefaultSocketPath
-		}
+	if testing.Testing() {
+		return SocketPath()
 	}
-	return SocketPath()
+	return DefaultSocketPath
 }
 
 // SandboxPolicy fetches project's effective host sandbox policy from
@@ -104,7 +102,7 @@ func SandboxPolicy(project string) (sandbox.Effective, error) {
 	if fi, err := os.Stat(sock); err != nil || fi.Mode()&os.ModeSocket == 0 {
 		return sandbox.Floor(), sandbox.ErrNoHostPolicy
 	}
-	resp, _, err := callSocket(sock, Request{Op: OpSandbox, Project: project}, nil, 10*time.Second)
+	resp, _, err := callSocket(sock, Request{Op: OpSandbox, Project: project}, nil, 2*time.Second)
 	if errors.Is(err, ErrUnavailable) {
 		return sandbox.Floor(), sandbox.ErrNoHostPolicy
 	}
@@ -124,7 +122,7 @@ func SandboxReport() (PolicyReport, error) {
 	if fi, err := os.Stat(sock); err != nil || fi.Mode()&os.ModeSocket == 0 {
 		return PolicyReport{}, sandbox.ErrNoHostPolicy
 	}
-	resp, _, err := callSocket(sock, Request{Op: OpSandbox}, nil, 10*time.Second)
+	resp, _, err := callSocket(sock, Request{Op: OpSandbox}, nil, 2*time.Second)
 	if errors.Is(err, ErrUnavailable) {
 		return PolicyReport{}, sandbox.ErrNoHostPolicy
 	}

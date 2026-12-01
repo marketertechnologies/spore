@@ -192,6 +192,9 @@ func ProjectName(projectRoot string) (string, error) {
 	}
 	if out, err := exec.Command("git", "-C", abs, "rev-parse", "--path-format=absolute", "--git-common-dir").Output(); err == nil {
 		if common := strings.TrimSpace(string(out)); common != "" {
+			if filepath.Base(common) != ".git" {
+				return "", fmt.Errorf("sandbox: git common dir %q is not <checkout>/.git (submodule or separate git dir): no project name", common)
+			}
 			abs = filepath.Dir(common)
 		}
 	}
@@ -284,7 +287,8 @@ func PaneSettings(c Config, denyWrite []string) (string, error) {
 // Linux, where the sandbox runtime skips write globs, so panes carry
 // these instead. Only existing files: for an absent path the runtime
 // mounts an empty read-only dir over the first missing parent, which
-// would hide a project's whole state dir.
+// would hide a project's whole state dir. A symlinked github.toml is
+// listed together with its target.
 func GithubTomlPaths() []string {
 	base := os.Getenv("XDG_STATE_HOME")
 	if base == "" {
@@ -297,8 +301,19 @@ func GithubTomlPaths() []string {
 	matches, _ := filepath.Glob(filepath.Join(base, "spore", "*", "github.toml"))
 	var out []string
 	for _, m := range matches {
-		if fi, err := os.Lstat(m); err == nil && fi.Mode().IsRegular() {
-			out = append(out, m)
+		if fi, err := os.Lstat(m); err != nil || (!fi.Mode().IsRegular() && fi.Mode()&os.ModeSymlink == 0) {
+			continue
+		}
+		real, err := filepath.EvalSymlinks(m)
+		if err != nil {
+			continue
+		}
+		if fi, err := os.Stat(real); err != nil || !fi.Mode().IsRegular() {
+			continue
+		}
+		out = append(out, m)
+		if real != m {
+			out = append(out, real)
 		}
 	}
 	sort.Strings(out)

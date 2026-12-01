@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -189,6 +190,48 @@ func TestGithubTomlPathsLiteral(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", filepath.Join(h, "xdg"))
 	if got := GithubTomlPaths(); got != nil {
 		t.Errorf("XDG_STATE_HOME ignored: %q", got)
+	}
+}
+
+func TestGithubTomlPathsSymlink(t *testing.T) {
+	h := isolateState(t)
+	base := filepath.Join(h, ".local/state/spore")
+	if err := os.MkdirAll(filepath.Join(base, "a"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(h, "store-github.toml")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "a", "github.toml")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(base, "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(h, "missing"), filepath.Join(base, "b", "github.toml")); err != nil {
+		t.Fatal(err)
+	}
+	realTarget, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{link, realTarget}
+	sort.Strings(want)
+	if got := GithubTomlPaths(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("paths = %q, want %q (a dangling link is skipped)", got, want)
+	}
+}
+
+func TestProjectNameRejectsSeparateGitDir(t *testing.T) {
+	dir := t.TempDir()
+	gd := filepath.Join(t.TempDir(), "modules")
+	if out, err := exec.Command("git", "init", "-q", "--separate-git-dir", gd, dir).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v: %s", err, out)
+	}
+	if got, err := ProjectName(dir); err == nil {
+		t.Fatalf("ProjectName = %q, want an error for a git dir not named .git", got)
 	}
 }
 
