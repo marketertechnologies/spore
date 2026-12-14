@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -86,7 +87,7 @@ func TestFleetReplenishHook_StdoutEmpty(t *testing.T) {
 	t.Setenv("AGENT_BUDGET_STATE_DIR", t.TempDir())
 	t.Setenv("AGENT_BUDGET_MODE", "api")
 	t.Setenv("SPORE_FLEET_MAX_WORKERS", "2")
-	t.Chdir(t.TempDir())
+	t.Chdir(initGitRepo(t))
 
 	orig := replenishReconcile
 	t.Cleanup(func() { replenishReconcile = orig })
@@ -141,5 +142,73 @@ func TestFleetWorkerAgentSetPrintClear(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Errorf("project root not untouched: %v", entries)
+	}
+}
+
+func initGitRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	gitRun(t, dir, "init", "-q")
+	gitRun(t, dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init")
+	return dir
+}
+
+func gitRun(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v: %s", args, err, out)
+	}
+}
+
+func TestFleetReplenishHook_SkipsNonProjectRoot(t *testing.T) {
+	repo := initGitRepo(t)
+	sub := filepath.Join(repo, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wt := filepath.Join(t.TempDir(), "wt")
+	gitRun(t, repo, "worktree", "add", "-q", wt)
+
+	cases := []struct {
+		name, dir string
+		want      bool
+	}{
+		{"repo root", repo, true},
+		{"not a repo", t.TempDir(), false},
+		{"subdir", sub, false},
+		{"linked worktree", wt, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			state := t.TempDir()
+			t.Setenv("SPORE_COORDINATOR_STATE_DIR", state)
+			t.Setenv("SKYHELM_STATE_DIR", "")
+			t.Setenv("SPORE_TASK_INBOX", filepath.Join(state, "inbox"))
+			t.Setenv("AGENT_BUDGET_STATE_DIR", t.TempDir())
+			t.Setenv("AGENT_BUDGET_MODE", "api")
+			t.Setenv("SPORE_FLEET_MAX_WORKERS", "2")
+			t.Chdir(tc.dir)
+
+			called := false
+			orig := replenishReconcile
+			t.Cleanup(func() { replenishReconcile = orig })
+			replenishReconcile = func(fleet.Config) (fleet.Result, error) {
+				called = true
+				return fleet.Result{}, nil
+			}
+			code, stdout, _ := captureHook(t, `{"hook_event_name":"Stop"}`, func() int {
+				if err := runFleetReplenishHook(nil); err != nil {
+					t.Errorf("runFleetReplenishHook: %v", err)
+					return 1
+				}
+				return 0
+			})
+			if code != 0 || stdout != "" {
+				t.Errorf("code=%d stdout=%q, want 0 and empty", code, stdout)
+			}
+			if called != tc.want {
+				t.Errorf("reconcile called = %v, want %v", called, tc.want)
+			}
+		})
 	}
 }
