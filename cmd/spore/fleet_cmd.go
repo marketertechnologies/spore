@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -261,9 +263,9 @@ func runFleetReplenishHook(args []string) error {
 		return nil
 	}
 
-	root, err := os.Getwd()
+	root, err := replenishProjectRoot()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "replenish-hook:", err)
+		fmt.Fprintln(os.Stderr, "replenish-hook: skipping reconcile:", err)
 		return nil
 	}
 	resolved, err := resolveMaxWorkers(0, root)
@@ -287,6 +289,42 @@ func runFleetReplenishHook(args []string) error {
 	fmt.Fprintf(os.Stderr, "replenish-hook: active=%d spawned=%d kept=%d reaped=%d skipped=%d\n",
 		len(res.Active), len(res.Spawned), len(res.Kept), len(res.Reaped), len(res.Skipped))
 	return nil
+}
+
+// replenishProjectRoot returns the firing session's cwd only when it is
+// the top of a main git checkout. The coordinator env leaks into any
+// `claude` run from a coordinator pane, so without this a one-off run in
+// a scratch dir, a subdir, or a linked worktree reconciles that dir as a
+// project and EnsureCoordinator spawns a bogus spore/<dir>/coordinator.
+func replenishProjectRoot() (string, error) {
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	out, err := exec.Command("git", "-C", wd, "rev-parse", "--path-format=absolute",
+		"--show-toplevel", "--git-dir", "--git-common-dir").Output()
+	if err != nil {
+		return "", fmt.Errorf("%s is not in a git work tree", wd)
+	}
+	f := strings.Fields(string(out))
+	if len(f) != 3 {
+		return "", fmt.Errorf("unexpected git rev-parse output %q", out)
+	}
+	top, gitDir, commonDir := canonPath(f[0]), canonPath(f[1]), canonPath(f[2])
+	if canonPath(wd) != top {
+		return "", fmt.Errorf("%s is not a repo root (toplevel %s)", wd, top)
+	}
+	if gitDir != commonDir {
+		return "", fmt.Errorf("%s is a linked worktree, not a project root", wd)
+	}
+	return wd, nil
+}
+
+func canonPath(p string) string {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return r
+	}
+	return filepath.Clean(p)
 }
 
 // isCoordinatorSession reports whether $SPORE_TASK_INBOX points under the
