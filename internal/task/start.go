@@ -27,7 +27,7 @@ func ValidateAgent(agent string) error {
 // Start flips status to active and (when starting from draft) creates
 // the worktree and wt/<slug> branch under <projectRoot>/.worktrees/.
 // In every case it spawns a detached tmux session named
-// "spore/<project>/<slug>" running ${SPORE_AGENT_BINARY:-claude-code}
+// "spore/<project>/<slug>" running ${SPORE_AGENT_BINARY:-claude}
 // in the worktree, with SPORE_TASK_SLUG=<slug> in the session env.
 // Returns the tmux session name on success.
 func Start(tasksDir, slug string) (string, error) {

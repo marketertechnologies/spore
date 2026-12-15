@@ -1,5 +1,5 @@
 // Package agentenv reads a project's agent.env: the per-project
-// variables spore seeds into the loop role panes it spawns, so one
+// variables spore seeds into every tmux session it spawns, so one
 // project's agents can run under a different account, budget state
 // directory or endpoint than the rest of the host.
 //
@@ -17,13 +17,13 @@ import (
 )
 
 // FileName is the per-project environment file spore seeds into the
-// loop role panes it spawns.
+// tmux sessions it spawns.
 const FileName = "agent.env"
 
 // reservedPrefixes are the variables spore sets itself. A project file
 // that reuses one would silently point an agent at another project's
 // root, inbox or state, so those entries are dropped rather than
-// honoured. Every variable the role-pane spawn passes carries one of
+// honoured. Every variable either spawn site passes carries one of
 // these prefixes.
 var reservedPrefixes = []string{"SPORE_", "WT_"}
 

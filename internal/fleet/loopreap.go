@@ -9,7 +9,8 @@ import (
 
 // reapFinishedLoopPanes kills the loop panes of this project's tasks
 // that are done, deleted or in an unknown state, keeping those of
-// active, paused and blocked tasks: the rule generic workers follow. DriveLoop only visits active tasks, so nothing else
+// active, paused, blocked and unparseable tasks: the rule generic
+// workers follow. DriveLoop only visits active tasks, so nothing else
 // would ever reap them. Returns the slugs reaped.
 func reapFinishedLoopPanes(projectRoot string, statusBySlug map[string]string) ([]string, error) {
 	project, err := task.ProjectName(projectRoot)
@@ -31,7 +32,7 @@ func reapFinishedLoopPanes(projectRoot string, statusBySlug map[string]string) (
 		}
 		slug, key, _ := strings.Cut(rest, "/")
 		switch statusBySlug[slug] {
-		case "active", "paused", "blocked":
+		case "active", "paused", "blocked", statusUnparseable:
 			continue
 		}
 		killRoleSession(strings.TrimSpace(line))

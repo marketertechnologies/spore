@@ -5,6 +5,11 @@
 # consumers and must stay canonical. The dogfood file carries the
 # project-specific deltas for spore-as-a-project.
 brief = "bootstrap/coordinator/dogfood-role.md"
+# Coordinator context caps (tokens); see docs/configuration.md.
+# Defaults: 250000 soft, 290000 hard (finish-unit); the force cap
+# follows a raised hard cap.
+# soft_cap = 350000
+# hard_cap = 400000
 
 [fleet]
 # Dogfood host runs a max-tier account: workers get the max-tier token

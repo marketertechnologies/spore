@@ -105,6 +105,32 @@ func TestRoleSpawnSpecIsolationWrap(t *testing.T) {
 	})
 }
 
+// Role notices must land where the coordinator's watcher looks even
+// when the watcher resolves state through XDG_STATE_HOME and no
+// SPORE_COORDINATOR_STATE_DIR is set.
+func TestRoleLoopNoticeLandsInWatchedInbox(t *testing.T) {
+	root := newGitRepoFor(t, "demo-project")
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("SPORE_COORDINATOR_STATE_DIR", "")
+	os.Unsetenv("SPORE_COORDINATOR_STATE_DIR")
+
+	notifyRoleLoop(root, "demo: hello")
+
+	dirs, err := coordinatorInboxDirs(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range dirs {
+		for _, e := range readInboxEnvelopes(t, d) {
+			if e.Body == "demo: hello" {
+				return
+			}
+		}
+	}
+	t.Errorf("notice not in any watched inbox %v", dirs)
+}
+
 func TestRoleSpawnBackoffPersistsAcrossReconcile(t *testing.T) {
 	requireToolchain(t)
 	dirs := newTestDirs(t)

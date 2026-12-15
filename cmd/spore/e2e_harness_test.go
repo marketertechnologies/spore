@@ -68,6 +68,15 @@ func e2eEnv(t *testing.T) []string {
 	)
 }
 
+func envValue(env []string, key string) string {
+	for i := len(env) - 1; i >= 0; i-- {
+		if v, ok := strings.CutPrefix(env[i], key+"="); ok {
+			return v
+		}
+	}
+	return ""
+}
+
 type cliResult struct {
 	code   int
 	stdout string
@@ -111,4 +120,52 @@ func gitIn(t *testing.T, dir string, args ...string) {
 	if err != nil {
 		t.Fatalf("git %v: %v: %s", args, err, out)
 	}
+}
+
+func tmuxSessions(t *testing.T) []string {
+	t.Helper()
+	out, err := exec.Command("tmux", "-L", testTmuxSocket, "list-sessions", "-F", "#{session_name}").Output()
+	if err != nil {
+		return nil
+	}
+	return strings.Fields(string(out))
+}
+
+func hasTmuxSession(t *testing.T, name string) bool {
+	t.Helper()
+	for _, s := range tmuxSessions(t) {
+		if s == name {
+			return true
+		}
+	}
+	return false
+}
+
+func killProjectSessions(t *testing.T, project string) {
+	t.Helper()
+	t.Cleanup(func() {
+		for _, s := range tmuxSessions(t) {
+			if strings.HasPrefix(s, "spore/"+project+"/") {
+				_ = exec.Command("tmux", "-L", testTmuxSocket, "kill-session", "-t", "="+s).Run()
+			}
+		}
+	})
+}
+
+func taskFile(slug, status string) string {
+	return "---\nstatus: " + status + "\nslug: " + slug + "\ntitle: " + slug + "\n---\nbody\n"
+}
+
+// fleetEnv is e2eEnv with the fleet flag on and fake agents for workers
+// and the coordinator.
+func fleetEnv(t *testing.T, agent string) []string {
+	t.Helper()
+	env := e2eEnv(t)
+	flag := filepath.Join(envValue(env, "XDG_STATE_HOME"), "spore", "fleet-enabled")
+	writeFile(t, flag, "", 0o644)
+	return append(env,
+		"SPORE_AGENT_BINARY="+agent,
+		"SPORE_COORDINATOR_AGENT=sleep 300",
+		"AGENT_BUDGET_MODE=api",
+	)
 }

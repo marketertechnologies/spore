@@ -7,18 +7,20 @@ import (
 	"time"
 )
 
-func initPlatformWatcher(dir string) (inboxWaiter, error) {
-	return newPlatformWatcher(dir, envDurationSeconds("WATCH_TIMEOUT", 604800))
+func initPlatformWatcher(dirs []string) (inboxWaiter, error) {
+	return newPlatformWatcher(dirs, envDurationSeconds("WATCH_TIMEOUT", 604800))
 }
 
-func newPlatformWatcher(dir string, timeout time.Duration) (inboxWaiter, error) {
+func newPlatformWatcher(dirs []string, timeout time.Duration) (inboxWaiter, error) {
 	inFd, err := syscall.InotifyInit1(syscall.IN_CLOEXEC)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := syscall.InotifyAddWatch(inFd, dir, syscall.IN_CREATE|syscall.IN_MOVED_TO); err != nil {
-		_ = syscall.Close(inFd)
-		return nil, err
+	for _, dir := range dirs {
+		if _, err := syscall.InotifyAddWatch(inFd, dir, syscall.IN_CREATE|syscall.IN_MOVED_TO); err != nil {
+			_ = syscall.Close(inFd)
+			return nil, err
+		}
 	}
 	epFd, err := syscall.EpollCreate1(syscall.EPOLL_CLOEXEC)
 	if err != nil {

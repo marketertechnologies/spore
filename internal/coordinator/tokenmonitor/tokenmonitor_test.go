@@ -245,3 +245,29 @@ func TestLedgerVerdictOldAndForceRows(t *testing.T) {
 		t.Errorf("broken sessions = %q, want dead1 dead2", sids)
 	}
 }
+
+// A hard cap raised through [coordinator] hard_cap past the default
+// force cap must not put the force band below the finish-unit band:
+// the force cap moves up with it, keeping the default spacing.
+func TestDefaultsKeepForceAboveARaisedHardCap(t *testing.T) {
+	got := Config{HardCap: 400000, StateDir: t.TempDir()}.Defaults()
+	if got.ForceCap <= got.HardCap {
+		t.Errorf("Defaults gave force %d <= hard %d", got.ForceCap, got.HardCap)
+	}
+	if got.SoftCap >= got.HardCap {
+		t.Errorf("Defaults gave soft %d >= hard %d", got.SoftCap, got.HardCap)
+	}
+	def := Config{StateDir: t.TempDir()}.Defaults()
+	if def.SoftCap != DefaultSoftCap || def.HardCap != DefaultHardCap || def.ForceCap != DefaultForceCap {
+		t.Errorf("unset caps = %d/%d/%d, want the defaults", def.SoftCap, def.HardCap, def.ForceCap)
+	}
+}
+
+func TestDefaultsKeepSoftBelowHardWhenOnlyOneCapIsSet(t *testing.T) {
+	for _, c := range []Config{{HardCap: 250000}, {SoftCap: 450000}} {
+		got := Config{SoftCap: c.SoftCap, HardCap: c.HardCap, StateDir: t.TempDir()}.Defaults()
+		if got.SoftCap >= got.HardCap {
+			t.Errorf("from %d/%d: Defaults gave soft %d >= hard %d", c.SoftCap, c.HardCap, got.SoftCap, got.HardCap)
+		}
+	}
+}

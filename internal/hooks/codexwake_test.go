@@ -86,7 +86,7 @@ func (f *fakeQueue) queue(_ context.Context, thread, msg string) error {
 
 func testCodexOpts(q *fakeQueue, w inboxWaiter, stderr *bytes.Buffer) codexWatchOpts {
 	return codexWatchOpts{
-		initWatcher: func(string) (inboxWaiter, error) { return w, nil },
+		initWatcher: func([]string) (inboxWaiter, error) { return w, nil },
 		sleep:       func(time.Duration) {},
 		queue:       q.queue,
 		stderr:      stderr,

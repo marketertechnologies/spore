@@ -1,12 +1,14 @@
 package fleet
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/versality/spore/internal/matter"
 	"github.com/versality/spore/internal/task"
@@ -645,6 +647,66 @@ func killRoleSessions(projectRoot string) {
 	}
 }
 
+// TestReconcileRoleLoopedSkipsSpawnBackoff pins that the generic
+// worker's respawn backoff never applies to a role-looped task: the
+// loop driver owns its panes, so a stale quick-death record must not
+// park it in BackedOff, and reconcile must not write a record for it.
+func TestReconcileRoleLoopedSkipsSpawnBackoff(t *testing.T) {
+	requireToolchain(t)
+
+	dirs := newTestDirs(t)
+	gitInit(t, dirs.project)
+	mustEnable(t)
+	t.Setenv("SPORE_AGENT_BINARY", "sleep 30")
+	shimClaudeOnPath(t)
+
+	writeRoleLoopTask(t, dirs.tasks, "keyed", "active")
+	t.Cleanup(func() {
+		killSporeSessions(dirs.project)
+		killRoleSessions(dirs.project)
+	})
+
+	stateDir, err := task.StateDirForProject(dirs.project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stale := map[string]spawnRecord{"keyed": {Last: time.Now().Add(-10 * time.Second)}}
+	raw, err := json.Marshal(stale)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spawns := filepath.Join(stateDir, "fleet-spawns.json")
+	if err := os.WriteFile(spawns, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for pass := 1; pass <= 2; pass++ {
+		r, err := Reconcile(Config{
+			TasksDir:    dirs.tasks,
+			ProjectRoot: dirs.project,
+			MaxWorkers:  3,
+		})
+		if err != nil {
+			t.Fatalf("pass %d: Reconcile: %v", pass, err)
+		}
+		if len(r.BackedOff) != 0 || len(r.Failed) != 0 {
+			t.Errorf("pass %d: BackedOff = %v, Failed = %v, want both empty", pass, r.BackedOff, r.Failed)
+		}
+		recs := map[string]json.RawMessage{}
+		if b, err := os.ReadFile(spawns); err == nil {
+			if err := json.Unmarshal(b, &recs); err != nil {
+				t.Fatalf("pass %d: parse %s: %v", pass, spawns, err)
+			}
+		}
+		if _, ok := recs["keyed"]; ok {
+			t.Errorf("pass %d: fleet-spawns.json has a record for role-looped keyed: %s", pass, recs["keyed"])
+		}
+	}
+}
+
 // TestReconcileDrivesLoopsPastAFailedSpawn: a generic task whose
 // worker cannot start (a typo under [worker]) is recorded and the
 // pass goes on to drive the looped task.
@@ -676,5 +738,43 @@ func TestReconcileDrivesLoopsPastAFailedSpawn(t *testing.T) {
 	spec := filepath.Join(task.RoleTaskDir(dirs.project, "keyed"), "spec.md")
 	if _, statErr := os.Stat(spec); statErr != nil {
 		t.Errorf("keyed: loop not driven after plain's spawn failed: %v", statErr)
+	}
+}
+
+// TestReconcileDrivesLoopsPastAFailedAgentAssign: a generic task whose
+// agent pick cannot be written back (a read-only task file) is
+// recorded and the pass goes on to drive the looped task.
+func TestReconcileDrivesLoopsPastAFailedAgentAssign(t *testing.T) {
+	requireToolchain(t)
+	if os.Geteuid() == 0 {
+		t.Skip("root writes a read-only file")
+	}
+
+	dirs := newTestDirs(t)
+	gitInit(t, dirs.project)
+	mustEnable(t)
+	t.Setenv("SPORE_AGENT_BINARY", "sleep 30")
+	shimClaudeOnPath(t)
+	writeTask(t, dirs.tasks, "plain", "active")
+	plain := filepath.Join(dirs.tasks, "plain.md")
+	if err := os.Chmod(plain, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	writeRoleLoopTask(t, dirs.tasks, "keyed", "active")
+	t.Cleanup(func() {
+		killSporeSessions(dirs.project)
+		killRoleSessions(dirs.project)
+	})
+
+	r, err := Reconcile(Config{TasksDir: dirs.tasks, ProjectRoot: dirs.project, MaxWorkers: 3})
+	if err == nil || !strings.Contains(err.Error(), "assign agent plain") {
+		t.Errorf("Reconcile err = %v, want the failed agent assign of plain reported", err)
+	}
+	if !equalSlices(r.Failed, []string{"plain"}) {
+		t.Errorf("Failed = %v, want [plain]", r.Failed)
+	}
+	spec := filepath.Join(task.RoleTaskDir(dirs.project, "keyed"), "spec.md")
+	if _, statErr := os.Stat(spec); statErr != nil {
+		t.Errorf("keyed: loop not driven after plain's agent assign failed: %v", statErr)
 	}
 }
