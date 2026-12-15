@@ -110,3 +110,35 @@ func TestRunTaskStartAgentFlagValidated(t *testing.T) {
 		t.Errorf("err = %v, want usage", err)
 	}
 }
+
+func TestRunTaskNewRoleWritesLoop(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := runTaskNew([]string{"--role", "--no-edit", "demo"}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile("tasks/demo.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, _, err := frontmatter.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Loop != task.LoopRole || m.Status != "draft" {
+		t.Errorf("meta = loop %q status %q, want %q draft", m.Loop, m.Status, task.LoopRole)
+	}
+}
+
+func TestRunTaskRoleDriveUsage(t *testing.T) {
+	err := runTask([]string{"role-drive"})
+	if err == nil || !strings.Contains(err.Error(), "usage: spore task role-drive <slug>") {
+		t.Errorf("err = %v, want role-drive usage", err)
+	}
+}
+
+func TestRunTaskStatusUsage(t *testing.T) {
+	err := runTask([]string{"status"})
+	if err == nil || !strings.Contains(err.Error(), "usage: spore task status <slug>") {
+		t.Errorf("err = %v, want status usage", err)
+	}
+}

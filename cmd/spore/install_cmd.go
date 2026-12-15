@@ -18,8 +18,9 @@ Usage:
   spore install --dest <dir>
 
 Copies the bundled skill bodies (spore-bootstrap, diagram,
-select-agent) into <root>/.claude/skills/ and <root>/.agents/skills/
-so claude-code and Codex in that project can discover and run them.
+select-agent and the rest under bootstrap/skills/) into
+<root>/.claude/skills/ and <root>/.agents/skills/ so claude-code and
+Codex in that project can discover and run them.
 Idempotent: re-runs only rewrite files whose contents drifted from
 the embedded copy.
 

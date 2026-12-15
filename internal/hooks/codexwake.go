@@ -136,7 +136,7 @@ type codexWatchOpts struct {
 	poll        time.Duration
 	settle      time.Duration
 	retry       time.Duration
-	initWatcher func(dir string) (inboxWaiter, error)
+	initWatcher func(dirs []string) (inboxWaiter, error)
 	sleep       func(time.Duration)
 	queue       func(ctx context.Context, thread, msg string) error
 	alive       func() bool
@@ -149,7 +149,7 @@ func defaultCodexWatchOpts(alive func() bool) codexWatchOpts {
 		poll:        poll,
 		settle:      envDurationSeconds("WATCH_SETTLE", 1),
 		retry:       5 * time.Second,
-		initWatcher: func(dir string) (inboxWaiter, error) { return newPlatformWatcher(dir, poll) },
+		initWatcher: func(dirs []string) (inboxWaiter, error) { return newPlatformWatcher(dirs, poll) },
 		sleep:       time.Sleep,
 		queue:       codexQueue,
 		alive:       alive,
@@ -180,7 +180,7 @@ func watchInboxCodex(ctx context.Context, inbox, key string, o codexWatchOpts) e
 	if err := ensureInbox(inbox); err != nil {
 		return err
 	}
-	w, err := o.initWatcher(inbox)
+	w, err := o.initWatcher([]string{inbox})
 	if err != nil || w == nil {
 		fmt.Fprintf(o.stderr, "watch-inbox --codex: inotify unavailable; polling every %s\n", o.poll)
 		w = nil

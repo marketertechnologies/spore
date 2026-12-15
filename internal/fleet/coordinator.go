@@ -9,8 +9,11 @@ import (
 	"strings"
 	"time"
 
+	spore "github.com/versality/spore"
 	"github.com/versality/spore/codexpolicy"
+	"github.com/versality/spore/internal/agentenv"
 	"github.com/versality/spore/internal/editor"
+	"github.com/versality/spore/internal/hooks"
 	"github.com/versality/spore/internal/task"
 )
 
@@ -75,7 +78,31 @@ func CoordinatorRolePath(projectRoot string) string {
 		}
 		return filepath.Join(projectRoot, cfg.Brief)
 	}
+	return defaultRolePath(projectRoot)
+}
+
+func defaultRolePath(projectRoot string) string {
 	return filepath.Join(projectRoot, "bootstrap", "coordinator", "role.md")
+}
+
+func nonEmptyFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular() && info.Size() > 0
+}
+
+// writeBundledRole drops the role embedded in this binary into dir so
+// a project without its own role file still boots a seeded
+// coordinator. Rewritten on every spawn so a spore upgrade reaches the
+// next coordinator without a manual copy.
+func writeBundledRole(dir string) (string, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, "bundled-role.md")
+	if err := os.WriteFile(path, spore.BundledCoordinatorRole, 0o644); err != nil {
+		return "", err
+	}
+	return path, nil
 }
 
 // EnsureCoordinator spawns the coordinator tmux session for projectRoot
@@ -85,11 +112,14 @@ func CoordinatorRolePath(projectRoot string) string {
 // session env. The session's command is a small shell snippet that
 // passes the role file's contents as the agent's first positional
 // arg when the file is readable and non-empty (so a default
-// claude-code agent boots with the role as its first user message),
-// and falls back to spawning the agent bare otherwise (so test agents
-// like `sleep 30` and consumers without a role file installed are
-// unaffected). Returns the session name and whether a spawn actually
-// happened.
+// claude-code agent boots with the role as its first user message).
+// When the default in-tree role file is missing, the role embedded in
+// the binary is written out and SPORE_COORDINATOR_ROLE points at it,
+// but only a claude or codex agent also gets it as an argument: a
+// custom launcher saw no arguments here before the fallback existed and
+// may reject them. An explicit override that points at a missing file
+// spawns the agent bare. Returns the session name and whether a spawn
+// actually happened.
 func EnsureCoordinator(projectRoot string) (string, bool, error) {
 	session := CoordinatorSessionName(projectRoot)
 	if hasSession(session) {
@@ -104,14 +134,52 @@ func EnsureCoordinator(projectRoot string) (string, bool, error) {
 	}
 	agent := coordinatorAgent(tomlCfg)
 	rolePath := CoordinatorRolePath(projectRoot)
+	project, err := task.ProjectName(projectRoot)
+	if err != nil {
+		return "", false, err
+	}
+	projectEnv, envMsgs, err := agentenv.Load(project)
+	for _, m := range envMsgs {
+		fmt.Fprintf(os.Stderr, "agent.env: %s\n", m)
+	}
+	if err != nil {
+		return "", false, err
+	}
+
+	passRole := true
+	if rolePath == defaultRolePath(projectRoot) && !nonEmptyFile(rolePath) {
+		coordinatorState, err := task.CoordinatorStateDir()
+		if err != nil {
+			return "", false, err
+		}
+		rolePath, err = writeBundledRole(filepath.Join(coordinatorState, project))
+		if err != nil {
+			return "", false, err
+		}
+		passRole = agentTakesPrompt(agent)
+	}
+
 	args, err := coordinatorSessionArgs(projectRoot, session, rolePath, tomlCfg)
 	if err != nil {
 		return "", false, err
 	}
-	args = append(args, coordinatorShellCommand(agent, rolePath))
-	out, err := exec.Command("tmux", args...).CombinedOutput()
+	args = append(args, agentenv.TmuxArgs(projectEnv)...)
+	cmd := "exec " + agent
+	if passRole {
+		cmd = coordinatorShellCommand(agent, rolePath)
+	}
+	out, err := task.TmuxNewSession(args, cmd).CombinedOutput()
 	if err != nil {
 		return "", false, fmt.Errorf("tmux new-session: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	if pane := task.SessionPaneID(session); pane != "" {
+		inbox, err := task.CoordinatorInboxDirForProject(projectRoot)
+		if err == nil {
+			err = hooks.RecordInboxOwner(inbox, pane)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "spore: record coordinator inbox owner: %v\n", err)
+		}
 	}
 	// tmux registers the session before the inner shell execs the
 	// agent. Wait briefly, then confirm the session survived; an
@@ -127,8 +195,8 @@ func EnsureCoordinator(projectRoot string) (string, bool, error) {
 	return session, true, nil
 }
 
-// coordinatorSessionArgs builds the `tmux new-session` argv for the
-// coordinator, minus the trailing shell command.
+// coordinatorSessionArgs builds the `tmux new-session` options for the
+// coordinator, minus the subcommand and the trailing shell command.
 func coordinatorSessionArgs(projectRoot, session, rolePath string, tomlCfg CoordinatorConfig) ([]string, error) {
 	project, err := task.ProjectName(projectRoot)
 	if err != nil {
@@ -144,7 +212,7 @@ func coordinatorSessionArgs(projectRoot, session, rolePath string, tomlCfg Coord
 	}
 
 	args := []string{
-		"new-session", "-d",
+		"-d",
 		"-s", session,
 		"-c", projectRoot,
 		"-e", "SPORE_TASK_SLUG=" + CoordinatorSlug,
@@ -299,6 +367,12 @@ func isClaudeAgent(agent string) bool {
 func isCodexAgent(agent string) bool {
 	fields := strings.Fields(agent)
 	return len(fields) > 0 && filepath.Base(fields[0]) == "codex"
+}
+
+// agentTakesPrompt reports whether agent's binary is one spore knows
+// takes a positional first prompt. The agent string may carry flags.
+func agentTakesPrompt(agent string) bool {
+	return isClaudeAgent(agent) || isCodexAgent(agent)
 }
 
 // shellSingleQuote returns s wrapped in single quotes, with embedded

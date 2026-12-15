@@ -65,7 +65,7 @@ func TestWatchInbox_DrainPreCheckWakes(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	opts := watchOpts{
 		timeout: time.Second, settle: 0,
-		initWatcher: func(string) (inboxWaiter, error) {
+		initWatcher: func([]string) (inboxWaiter, error) {
 			t.Fatal("watcher should not init when pre-drain found files")
 			return nil, nil
 		},
@@ -83,10 +83,10 @@ func TestWatchInbox_DrainPreCheckWakes(t *testing.T) {
 		t.Errorf("missing second line: %q", out)
 	}
 	if _, err := os.Stat(filepath.Join(inbox, "100-1-1.json")); !os.IsNotExist(err) {
-		t.Errorf("file should have moved to read/")
+		t.Errorf("file should have been claimed out of the inbox top level")
 	}
-	if _, err := os.Stat(filepath.Join(inbox, "read", "100-1-1.json")); err != nil {
-		t.Errorf("expected file in read/: %v", err)
+	if _, err := os.Stat(filepath.Join(inbox, pendingSubdir, "100-1-1.json")); err != nil {
+		t.Errorf("expected file staged in %s/: %v", pendingSubdir, err)
 	}
 }
 
@@ -96,7 +96,7 @@ func TestWatchInbox_TimeoutReturnsNil(t *testing.T) {
 	var slept []time.Duration
 	opts := watchOpts{
 		timeout: time.Second, settle: 5 * time.Second,
-		initWatcher: func(string) (inboxWaiter, error) {
+		initWatcher: func([]string) (inboxWaiter, error) {
 			return &fakeWaiter{woke: false}, nil
 		},
 		sleep: func(d time.Duration) { slept = append(slept, d) },
@@ -123,7 +123,7 @@ func TestWatchInbox_WakeOnEventDrains(t *testing.T) {
 	}
 	opts := watchOpts{
 		timeout: time.Second, settle: 250 * time.Millisecond,
-		initWatcher: func(string) (inboxWaiter, error) { return w, nil },
+		initWatcher: func([]string) (inboxWaiter, error) { return w, nil },
 		sleep:       func(d time.Duration) { slept = append(slept, d) },
 	}
 	var stdout bytes.Buffer
@@ -148,7 +148,7 @@ func TestWatchInbox_InotifyFailFallsBackToSleep(t *testing.T) {
 	var slept []time.Duration
 	opts := watchOpts{
 		timeout: 7 * time.Second, settle: time.Second,
-		initWatcher: func(string) (inboxWaiter, error) {
+		initWatcher: func([]string) (inboxWaiter, error) {
 			return nil, errors.New("nope")
 		},
 		sleep: func(d time.Duration) {
@@ -177,7 +177,7 @@ func TestWatchInbox_SleepFallbackEmptyReturnsNil(t *testing.T) {
 	_, slug, _ := setupInbox(t)
 	opts := watchOpts{
 		timeout: time.Second, settle: 0,
-		initWatcher: func(string) (inboxWaiter, error) {
+		initWatcher: func([]string) (inboxWaiter, error) {
 			return nil, errors.New("nope")
 		},
 		sleep: func(time.Duration) {},
@@ -199,7 +199,7 @@ func TestWatchInbox_DrainAfterTimeoutCatchesRace(t *testing.T) {
 	}
 	opts := watchOpts{
 		timeout: time.Second, settle: 0,
-		initWatcher: func(string) (inboxWaiter, error) { return w, nil },
+		initWatcher: func([]string) (inboxWaiter, error) { return w, nil },
 		sleep:       func(time.Duration) { t.Fatal("no settle on timeout") },
 	}
 	var stdout bytes.Buffer
@@ -257,7 +257,7 @@ func TestWatchInboxAt_EnvDrivenInboxPath(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	opts := watchOpts{
 		timeout: time.Second, settle: 0,
-		initWatcher: func(string) (inboxWaiter, error) {
+		initWatcher: func([]string) (inboxWaiter, error) {
 			t.Fatal("watcher should not init when pre-drain found files")
 			return nil, nil
 		},
@@ -269,6 +269,184 @@ func TestWatchInboxAt_EnvDrivenInboxPath(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "[t] s: hello") {
 		t.Errorf("stdout: %q", stdout.String())
+	}
+}
+
+func makeInbox(t *testing.T, dir string) {
+	t.Helper()
+	for _, sub := range []string{"read", ".tmp"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A coordinator watches its poke channel AND its message inbox. A file
+// in the message inbox alone must wake it and be drained.
+func TestWatchInboxAtDirs_MessageInboxOnlyWakes(t *testing.T) {
+	tmp := t.TempDir()
+	poke := filepath.Join(tmp, "poke")
+	msg := filepath.Join(tmp, "msg")
+	makeInbox(t, poke)
+	makeInbox(t, msg)
+	writeTell(t, filepath.Join(msg, "100-1-1.json"),
+		`{"ts":"t","source":"worker","body":"mail"}`)
+
+	var stdout, stderr bytes.Buffer
+	opts := watchOpts{
+		timeout: time.Second, settle: 0,
+		initWatcher: func([]string) (inboxWaiter, error) {
+			t.Fatal("watcher should not init when pre-drain found files")
+			return nil, nil
+		},
+		sleep: func(time.Duration) { t.Fatal("sleep should not be called") },
+	}
+	err := watchInboxAtDirs([]string{poke, msg}, &stdout, &stderr, opts)
+	if !errors.Is(err, ErrWake) {
+		t.Fatalf("got err=%v, want ErrWake", err)
+	}
+	if !strings.Contains(stdout.String(), "[t] worker: mail") {
+		t.Errorf("missing drained line: %q", stdout.String())
+	}
+	if _, err := os.Stat(filepath.Join(msg, pendingSubdir, "100-1-1.json")); err != nil {
+		t.Errorf("message-inbox file should be staged in its own %s/: %v", pendingSubdir, err)
+	}
+}
+
+// A file in the poke channel alone (interactive-session poke) must still
+// wake a coordinator that also watches its message inbox.
+func TestWatchInboxAtDirs_PokeChannelOnlyWakes(t *testing.T) {
+	tmp := t.TempDir()
+	poke := filepath.Join(tmp, "poke")
+	msg := filepath.Join(tmp, "msg")
+	makeInbox(t, poke)
+	makeInbox(t, msg)
+	writeTell(t, filepath.Join(poke, "1.json"),
+		`{"ts":"t","source":"notification","body":"poke"}`)
+
+	var stdout, stderr bytes.Buffer
+	opts := watchOpts{
+		timeout: time.Second, settle: 0,
+		initWatcher: func([]string) (inboxWaiter, error) {
+			t.Fatal("watcher should not init when pre-drain found files")
+			return nil, nil
+		},
+		sleep: func(time.Duration) { t.Fatal("sleep should not be called") },
+	}
+	err := watchInboxAtDirs([]string{poke, msg}, &stdout, &stderr, opts)
+	if !errors.Is(err, ErrWake) {
+		t.Fatalf("got err=%v, want ErrWake", err)
+	}
+	if !strings.Contains(stdout.String(), "[t] notification: poke") {
+		t.Errorf("missing poke line: %q", stdout.String())
+	}
+	if _, err := os.Stat(filepath.Join(poke, pendingSubdir, "1.json")); err != nil {
+		t.Errorf("poke file should be staged in poke/%s/: %v", pendingSubdir, err)
+	}
+}
+
+// A single wake drains every watched dir; counts sum and each file lands
+// in its own dir's read/.
+func TestWatchInboxAtDirs_DrainsAllDirsOnPreCheck(t *testing.T) {
+	tmp := t.TempDir()
+	poke := filepath.Join(tmp, "poke")
+	msg := filepath.Join(tmp, "msg")
+	makeInbox(t, poke)
+	makeInbox(t, msg)
+	writeTell(t, filepath.Join(poke, "1.json"), `{"ts":"a","source":"notification","body":"poke"}`)
+	writeTell(t, filepath.Join(msg, "2.json"), `{"ts":"b","source":"worker","body":"mail"}`)
+
+	var stdout, stderr bytes.Buffer
+	opts := watchOpts{
+		timeout: time.Second, settle: 0,
+		initWatcher: func([]string) (inboxWaiter, error) {
+			t.Fatal("watcher should not init when pre-drain found files")
+			return nil, nil
+		},
+		sleep: func(time.Duration) {},
+	}
+	err := watchInboxAtDirs([]string{poke, msg}, &stdout, &stderr, opts)
+	if !errors.Is(err, ErrWake) {
+		t.Fatalf("got err=%v, want ErrWake", err)
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "[a] notification: poke") {
+		t.Errorf("missing poke line: %q", out)
+	}
+	if !strings.Contains(out, "[b] worker: mail") {
+		t.Errorf("missing mail line: %q", out)
+	}
+	if _, err := os.Stat(filepath.Join(poke, pendingSubdir, "1.json")); err != nil {
+		t.Errorf("poke file not staged in poke/%s/: %v", pendingSubdir, err)
+	}
+	if _, err := os.Stat(filepath.Join(msg, pendingSubdir, "2.json")); err != nil {
+		t.Errorf("mail file not staged in msg/%s/: %v", pendingSubdir, err)
+	}
+}
+
+// The watcher is armed on ALL dirs so a wake can fire from any of them,
+// and on wake every dir is drained.
+func TestWatchInboxAtDirs_WatchesAllDirsAndDrainsOnWake(t *testing.T) {
+	tmp := t.TempDir()
+	poke := filepath.Join(tmp, "poke")
+	msg := filepath.Join(tmp, "msg")
+	makeInbox(t, poke)
+	makeInbox(t, msg)
+
+	var watched []string
+	w := &fakeWaiter{
+		woke: true,
+		afterWake: func() {
+			writeTell(t, filepath.Join(msg, "late.json"),
+				`{"ts":"t","source":"worker","body":"woke"}`)
+		},
+	}
+	opts := watchOpts{
+		timeout: time.Second, settle: 0,
+		initWatcher: func(dirs []string) (inboxWaiter, error) {
+			watched = dirs
+			return w, nil
+		},
+		sleep: func(time.Duration) {},
+	}
+	var stdout bytes.Buffer
+	err := watchInboxAtDirs([]string{poke, msg}, &stdout, &bytes.Buffer{}, opts)
+	if !errors.Is(err, ErrWake) {
+		t.Fatalf("got err=%v, want ErrWake", err)
+	}
+	if len(watched) != 2 || watched[0] != poke || watched[1] != msg {
+		t.Errorf("watcher armed on %v, want [%s %s]", watched, poke, msg)
+	}
+	if !strings.Contains(stdout.String(), "[t] worker: woke") {
+		t.Errorf("post-wake drain missed message inbox: %q", stdout.String())
+	}
+}
+
+// inotify-unavailable fallback still drains every dir after the sleep.
+func TestWatchInboxAtDirs_FallbackDrainsAllDirs(t *testing.T) {
+	tmp := t.TempDir()
+	poke := filepath.Join(tmp, "poke")
+	msg := filepath.Join(tmp, "msg")
+	makeInbox(t, poke)
+	makeInbox(t, msg)
+
+	opts := watchOpts{
+		timeout: 3 * time.Second, settle: 0,
+		initWatcher: func([]string) (inboxWaiter, error) {
+			return nil, errors.New("nope")
+		},
+		sleep: func(time.Duration) {
+			writeTell(t, filepath.Join(msg, "fb.json"),
+				`{"ts":"t","source":"worker","body":"slept"}`)
+		},
+	}
+	var stdout, stderr bytes.Buffer
+	err := watchInboxAtDirs([]string{poke, msg}, &stdout, &stderr, opts)
+	if !errors.Is(err, ErrWake) {
+		t.Fatalf("got err=%v, want ErrWake", err)
+	}
+	if !strings.Contains(stdout.String(), "[t] worker: slept") {
+		t.Errorf("fallback did not drain message inbox: %q", stdout.String())
 	}
 }
 

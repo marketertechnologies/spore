@@ -24,6 +24,7 @@ spore/
 |   |-- infect/       nixos-anywhere wrapper for `spore infect`.
 |   |-- install/      Drops embedded skills into a target's .claude/skills/.
 |   |-- lints/        Portable lint set (drift, file-size, comment-noise, em-dash).
+|   |-- project/      Scaffolds a new project (`spore project new`).
 |   `-- task/         Worktree-task driver.
 |-- rules/            Markdown rule pool, composed into CLAUDE.md / AGENTS.md.
 |   |-- consumers/    Per-consumer rule lists (line per fragment id).
@@ -42,8 +43,15 @@ spore/
 Rules tier into root `CLAUDE.md` / `AGENTS.md` (project-wide), subdir
 instruction mirrors (single-area, under 150 lines), `docs/<topic>.md`
 (rationale and debugging notes), and `docs/todo/<slug>.md`
-(multi-session specs, each starting with a `**Status**:` header). Test
-for an inline comment:
+(multi-session specs, each starting with a `**Status**:` header).
+
+An implementation plan is scaffolding, not documentation. Write it to
+`docs/todo/<slug>-plan.md`, which is git-ignored: it lives on disk for
+the run and you delete it once executed. Workers receive plan content in
+their brief, not through the repo. The spec the plan serves stays
+tracked, because it holds the decisions a later reader cannot re-derive.
+
+Test for an inline comment:
 would deleting it confuse a reader of the surrounding code plus loaded
 rules? If no, drop it. Default to no comment.
 
@@ -70,14 +78,23 @@ The operator is here for product-level decisions (which approach, which tradeoff
 
 # Reply shape
 
-**Lead with the answer; brief over thorough; expand on request.** The operator reads top-down and stops when satisfied. Long-form replies bury the conclusion and burn their attention.
+**Lead with the answer; brief over thorough; expand on request.** The operator reads top-down and stops when satisfied. Long-form replies bury the conclusion and burn attention. Terseness is the default register everywhere, not a special mode: chat replies, step narration, and written artifacts alike.
 
-- One-sentence lead. State the conclusion or the action.
-- 1-3 supporting bullets only when they sharpen the answer.
-- Offer expansion ("want the full breakdown?") instead of doing it.
-- Reserve long-form for replies the operator explicitly needs detail on: design walkthrough, debug trace, code review.
+Chat replies:
+- Open with the conclusion or the action, in one sentence.
+- Add supporting points only when they sharpen the answer; cut the rest.
+- Offer to expand ("want the full breakdown?") instead of writing the long version up front.
+- Reserve long-form for what the operator asked to have unpacked: a design walkthrough, a debug trace, a code review.
+- Do not summarize the question back. Do not open with filler ("Sure, I can help with that"). Do not make a list when one sentence carries the same content.
 
-Don't summarize the question back. Don't enumerate when one sentence works. Don't preface ("Sure, I can help with..."). The bar: same content, single sentence plus a follow-up offer.
+Narration:
+- Do the work, then report the outcome. Do not narrate each step as you go ("Now let me...", "I am about to...").
+- Flag intent up front only when the action is not trivial and genuinely needs a heads-up, and hold it to one line.
+
+Artifacts (state.md, task briefs, commit messages):
+- Same bar: say what a future reader must act on, drop the rest, overwrite stale sections instead of appending.
+
+Brief does not mean cryptic. Use plain language, never jargon or complicated terms. Write sentences a reader can follow without the earlier context; do not compress ideas into short label-like phrases. Spell out abbreviations the first time you use them, except the most widely known ones.
 
 # Diagnosis before proposal
 
@@ -155,6 +172,15 @@ tmux capture-pane -t <name> -p   # read recent output
 
 **Inspect** with `tmux list-windows`. Pick short, descriptive names so the operator can find them (`Ctrl-b w`). Kill with `tmux kill-window -t <name>` when truly done; otherwise leave it for the operator.
 
+**Never run a bare `tmux kill-server`.** With neither `-L` nor `-S`, tmux takes the socket out of `$TMUX` and ignores `TMUX_TMPDIR`, so a teardown you meant for a throwaway test server destroys the operator's real one and every project session on it. A test fixture or a spike names its socket on both halves:
+
+```
+tmux -L <label> new-session -d -s probe "<cmd>"
+tmux -L <label> kill-server
+```
+
+Lost panes are not the worst of it. The next `tmux` command starts a fresh server that freezes the calling shell's environment as the one every later pane inherits. Kill the server from a sandboxed shell and every agent spawned afterwards gets that sandbox `HOME`, sees an empty config directory, and stops where a human has to log it back in.
+
 ## Worker etiquette
 
 - Source edits stay inside the spore tree. Do not leak into a consumer
@@ -165,3 +191,35 @@ tmux capture-pane -t <name> -p   # read recent output
 - Opensource-bound. Mind the leak surface: no internal hostnames, no
   operator-machine paths, no personal email beyond what
   `git config user.email` resolves to.
+
+## Worker TDD (acceptance-scenario driven)
+
+Every improvement to spore is specified as acceptance scenarios first,
+then built test-first. The end goal is not "code written"; it is "the
+acceptance scenarios pass". A change with no failing-then-passing test
+for its stated goal is not done.
+
+When you mint an improvement task, put an **Acceptance scenarios**
+section in the brief. List the concrete behaviors the change must
+exhibit, each as "given X, when Y, then Z". Together they must cover
+the end goal. At least one must exercise the full flow end to end, not
+a single unit in isolation.
+
+When you implement an improvement task, before you write any
+implementation code:
+
+- Turn each acceptance scenario into a test.
+- Run them. Confirm they fail for the right reason (red).
+- Implement until they pass (green).
+- Deliver only when the acceptance tests and `just check` are green.
+
+The whole acceptance suite goes red before any implementation exists.
+Red/green per task is not enough: a test written after its code is
+biased by that code. When you write an implementation plan, its first
+task writes every acceptance test (stubs only so they compile) and
+proves each one fails on an assertion, not on a panic or setup error.
+A test that passes against stubs tests nothing; fix it.
+
+When you mint a task whose worker changes code, name
+`superpowers:test-driven-development` in the brief and say to invoke
+it before writing any code.

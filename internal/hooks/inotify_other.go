@@ -7,10 +7,10 @@ import (
 	"time"
 )
 
-func initPlatformWatcher(dir string) (inboxWaiter, error) {
+func initPlatformWatcher(dirs []string) (inboxWaiter, error) {
 	return nil, errors.New("inotify only supported on linux")
 }
 
-func newPlatformWatcher(dir string, timeout time.Duration) (inboxWaiter, error) {
-	return initPlatformWatcher(dir)
+func newPlatformWatcher(dirs []string, timeout time.Duration) (inboxWaiter, error) {
+	return initPlatformWatcher(dirs)
 }

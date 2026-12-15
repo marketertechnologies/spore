@@ -38,7 +38,10 @@ const (
 	// under a non-spore session name) respawns itself in place too.
 	// The exec target is the host shim that spore infect installs;
 	// keep this in sync with internal/infect/infect.go install paths.
-	coordinatorRespawnCommand = `tmux respawn-pane -k -t "$(tmux display-message -p '#S'):0" 'exec /usr/local/bin/spore-coordinator-launch'`
+	// The pane command is an argv, not one string, so tmux execs it
+	// instead of running it through a default-shell that may be the
+	// spore-attach login shell.
+	coordinatorRespawnCommand = `tmux respawn-pane -k -t "$(tmux display-message -p '#S'):0" /bin/sh -c 'exec /usr/local/bin/spore-coordinator-launch'`
 )
 
 type Config struct {
@@ -48,6 +51,8 @@ type Config struct {
 	StateDir   string
 	LedgerFile string
 	Inbox      string
+
+	loweredSoftCap int
 }
 
 type CheckResult struct {
@@ -74,6 +79,15 @@ func (c Config) Defaults() Config {
 	}
 	if c.ForceCap <= 0 {
 		c.ForceCap = DefaultForceCap
+		if c.HardCap >= c.ForceCap {
+			c.ForceCap = c.HardCap * DefaultForceCap / DefaultHardCap
+		}
+	}
+	// One cap set on its own can land the soft cap at or above the
+	// hard one, which would skip the handoff warning entirely.
+	if c.SoftCap >= c.HardCap {
+		c.loweredSoftCap = c.SoftCap
+		c.SoftCap = c.HardCap * DefaultSoftCap / DefaultHardCap
 	}
 	if c.StateDir == "" {
 		c.StateDir = defaultStateDir()
@@ -190,6 +204,11 @@ func Check(cfg Config, payload HookPayload) CheckResult {
 				"Finish-unit cap is %d (past it, finish the in-flight unit and wrap;\n"+
 				"a reminder fires on every Stop). Force cap is %d (immediate wrap).",
 			ctx, cfg.SoftCap, coordinatorRespawnCommand, cfg.HardCap, cfg.ForceCap)
+		if cfg.loweredSoftCap > 0 {
+			result.Message += fmt.Sprintf(
+				"\nNote: soft_cap %d is not below hard_cap %d, so the soft warning is scaled down with the hard cap.",
+				cfg.loweredSoftCap, cfg.HardCap)
+		}
 		appendLedger(cfg, sid, ctx, true, false, false)
 		return result
 	}

@@ -18,7 +18,7 @@
 // <state>/<slug>/token-monitor/<session_id>.soft; the worker monitor
 // has no state dir of its own.
 //
-// Role-loop panes (engineer / reviewer, spawned by fleet rolespawn)
+// Loop role panes (any SPORE_ROLE, spawned by fleet rolespawn)
 // have no inbox; they are detected via SPORE_ROLE and metered with the
 // same bands and caps but role-appropriate wrap instructions: commit
 // in-flight work to the task branch, write the phase artifact only if
@@ -70,11 +70,12 @@ type Config struct {
 	Inbox               string
 	CoordinatorStateDir string
 
-	// Role-pane fields, from the rolespawn session env. A recognised
+	// Role-pane fields, from the rolespawn session env. A non-empty
 	// Role routes Check to the role path regardless of Inbox, which a
 	// role pane may inherit from the spawning environment.
 	Role             string
 	ReviewerInstance string
+	RoleSession      string
 	RoleSlug         string
 	TaskDir          string
 }
@@ -123,12 +124,11 @@ func defaultCoordinatorStateDir() string {
 	return filepath.Join(home, ".local", "state", "spore", "coordinator")
 }
 
-// IsRolePane returns true when the session is a role-loop pane. Only
-// the two kernel roles count: an unrecognised SPORE_ROLE falls through
-// to the worker path (and its empty-inbox skip) rather than receiving
-// wrap instructions written for a different exit contract.
+// IsRolePane reports whether the session is a loop role pane. A loop
+// step may name any role, so any SPORE_ROLE counts; the agent.env
+// loader reserves SPORE_*, so only rolespawn sets it.
 func (c Config) IsRolePane() bool {
-	return c.Role == "engineer" || c.Role == "reviewer"
+	return c.Role != ""
 }
 
 // IsCoordinator returns true if the inbox is under the coordinator
@@ -305,7 +305,9 @@ const roleRespawnLine = "The role-loop driver respawns this phase's pane on its 
 // caps, but the exit contract is commit-to-branch plus phase artifact
 // instead of a tasks/<slug>.md flush. A pane that cannot finish its
 // phase leaves the artifact unwritten; the respawned pane redoes the
-// phase from the committed branch.
+// phase from the committed branch. It never falls back to the newest
+// transcript under the cwd: every pane of a task shares the task
+// worktree, so that guess could meter a sibling pane.
 func checkRolePane(cfg Config, payload HookPayload) CheckResult {
 	slug := cfg.RoleSlug
 	if slug == "" && cfg.TaskDir != "" {
@@ -317,9 +319,6 @@ func checkRolePane(cfg Config, payload HookPayload) CheckResult {
 
 	tpath := payload.TranscriptPath
 	if tpath == "" || !fileExists(tpath) {
-		tpath = transcript.FindFallbackTranscript()
-	}
-	if tpath == "" {
 		return CheckResult{Level: "skip", Slug: slug}
 	}
 
@@ -399,7 +398,13 @@ func checkRolePane(cfg Config, payload HookPayload) CheckResult {
 // artifact is written only when complete: a half-finished response or
 // verdict would advance the loop on work that never happened.
 func roleWrapSteps(cfg Config, slug string) string {
-	if cfg.Role == "reviewer" {
+	kill := workerKillCommand
+	if cfg.RoleSession != "" {
+		kill = fmt.Sprintf("tmux kill-session -t %q", cfg.RoleSession)
+	}
+	switch cfg.Role {
+	case "engineer":
+	case "reviewer":
 		instance := cfg.ReviewerInstance
 		if instance == "" {
 			instance = "<instance>"
@@ -409,7 +414,14 @@ func roleWrapSteps(cfg Config, slug string) string {
 				"     reviews/%s/round-N.json under $SPORE_TASK_DIR; otherwise leave it\n"+
 				"     unwritten so the respawned pane redoes the review round.\n"+
 				"  2. Run: %s\n",
-			instance, workerKillCommand)
+			instance, kill)
+	default:
+		return fmt.Sprintf(
+			"  1. Commit in-flight work to the wt/%s branch now (role %s); a WIP commit is fine.\n"+
+				"  2. If your step's output is complete, write it under $SPORE_TASK_DIR;\n"+
+				"     otherwise leave it unwritten so the respawned agent redoes the step.\n"+
+				"  3. Run: %s\n",
+			slug, cfg.Role, kill)
 	}
 	return fmt.Sprintf(
 		"  1. Commit in-flight work to the wt/%s branch now; a WIP commit is fine.\n"+
@@ -417,7 +429,7 @@ func roleWrapSteps(cfg Config, slug string) string {
 			"     responses/engineer-round-N.json under $SPORE_TASK_DIR; otherwise leave\n"+
 			"     it unwritten so the respawned pane redoes the round from the branch.\n"+
 			"  3. Run: %s\n",
-		slug, workerKillCommand)
+		slug, kill)
 }
 
 // roleSoftMarkerPath places the once-per-session marker under the role

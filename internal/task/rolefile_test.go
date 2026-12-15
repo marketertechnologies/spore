@@ -5,7 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestParseReviewStrict(t *testing.T) {
@@ -104,15 +106,15 @@ func TestEnsureLegacyMarkerGrandfathersExistingFilesOnly(t *testing.T) {
 
 func TestQuarantinePathIncrements(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "round-1.json")
-	dest, prior := QuarantinePath(p)
-	if dest != p+".invalid" || prior != 0 {
+	dest, prior, err := QuarantinePath(p)
+	if err != nil || dest != p+".invalid" || prior != 0 {
 		t.Fatalf("first = %s, %d", dest, prior)
 	}
 	if err := os.WriteFile(dest, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	dest, prior = QuarantinePath(p)
-	if dest != p+".invalid.2" || prior != 1 {
+	dest, prior, err = QuarantinePath(p)
+	if err != nil || dest != p+".invalid.2" || prior != 1 {
 		t.Fatalf("second = %s, %d", dest, prior)
 	}
 }
@@ -142,5 +144,63 @@ func TestListRoleFilesExpectedAuthors(t *testing.T) {
 		if err := ValidateRoleFile(root, "demo", f); err != nil {
 			t.Errorf("%s: %v", f.Rel, err)
 		}
+	}
+}
+
+// An Lstat error other than not-exist (here ENOTDIR: a path segment
+// is a regular file) must surface instead of probing names forever.
+func TestQuarantinePathReturnsLstatError(t *testing.T) {
+	parent := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(parent, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		dest string
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		dest, _, err := QuarantinePath(filepath.Join(parent, "round-1.json"))
+		done <- result{dest, err}
+	}()
+	select {
+	case r := <-done:
+		if r.err == nil || !errors.Is(r.err, syscall.ENOTDIR) {
+			t.Fatalf("QuarantinePath = %q, %v; want an ENOTDIR error", r.dest, r.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("QuarantinePath did not return on a non-not-exist Lstat error")
+	}
+}
+
+// Given a loop step whose own output sits at a built-in role path with
+// a different shape, when the loop's files are listed and validated,
+// then the step's shape decides: its valid output is kept, not checked
+// as a reviewer verdict and moved aside.
+func TestListRoleFilesStepShapeWinsAtBuiltInPath(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(RoleTaskDir(root, "s"), "reviews", "A")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "round-1.json"), []byte(`{"summary":"ok"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureLegacyMarker(root, "s"); err != nil {
+		t.Fatal(err)
+	}
+	sf := StepFiles{Step: "notes", Output: "reviews/A/round-{round}.json", Shape: "json", Required: []string{"summary"}}
+	files, err := ListRoleFiles(root, "s", sf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 1 {
+		t.Fatalf("files = %+v, want the one step output", files)
+	}
+	if files[0].Step == nil || files[0].Instance != "" {
+		t.Errorf("file listed as %+v, want it owned by step %q", files[0], sf.Step)
+	}
+	if err := ValidateRoleFile(root, "s", files[0]); err != nil {
+		t.Errorf("valid step output rejected: %v", err)
 	}
 }

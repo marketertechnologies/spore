@@ -9,7 +9,7 @@ import (
 // TestDoneClearsReadyMarker asserts task.Done removes the
 // state/ready marker the role-loop dropped at PhaseDone, while
 // preserving the rest of `.spore/<slug>/` (spec.md, summary.md,
-// responses, reviews) as historical record.
+// responses, reviews) as historical record under `.spore/.done/`.
 func TestDoneClearsReadyMarker(t *testing.T) {
 	tasksDir := t.TempDir()
 	projectRoot := filepath.Dir(tasksDir)
@@ -41,11 +41,19 @@ func TestDoneClearsReadyMarker(t *testing.T) {
 	if _, err := os.Stat(readyMarker); !os.IsNotExist(err) {
 		t.Errorf("ready marker should be removed after Done, stat err = %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(roleTaskDir, "spec.md")); err != nil {
+	// The record moves under .spore/.done/ so a reused slug starts fresh.
+	archived := DoneRoleTaskDirs(projectRoot, "x")
+	if len(archived) != 1 {
+		t.Fatalf("archived trees for x = %v, want one", archived)
+	}
+	if _, err := os.Stat(filepath.Join(archived[0], "spec.md")); err != nil {
 		t.Errorf("spec.md should survive Done: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(roleTaskDir, "summary.md")); err != nil {
+	if _, err := os.Stat(filepath.Join(archived[0], "summary.md")); err != nil {
 		t.Errorf("summary.md should survive Done: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(archived[0], "state", "ready")); !os.IsNotExist(err) {
+		t.Errorf("ready marker should not survive Done in the record, stat err = %v", err)
 	}
 }
 

@@ -27,7 +27,7 @@ func ValidateAgent(agent string) error {
 // Start flips status to active and (when starting from draft) creates
 // the worktree and wt/<slug> branch under <projectRoot>/.worktrees/.
 // In every case it spawns a detached tmux session named
-// "spore/<project>/<slug>" running ${SPORE_AGENT_BINARY:-claude-code}
+// "spore/<project>/<slug>" running ${SPORE_AGENT_BINARY:-claude}
 // in the worktree, with SPORE_TASK_SLUG=<slug> in the session env.
 // Returns the tmux session name on success.
 func Start(tasksDir, slug string) (string, error) {
@@ -74,13 +74,13 @@ func activate(tasksDir, slug string, opts StartOptions) (frontmatter.Meta, error
 	if err != nil {
 		return frontmatter.Meta{}, fmt.Errorf("parse %s: %w", path, err)
 	}
-	// A role-looped task must never get the homogeneous worker session
-	// Start spawns: its panes are owned by DriveRoleLoop and share the
+	// A looped task must never get the homogeneous worker session
+	// Start spawns: its panes are owned by DriveLoop and share the
 	// same wt/<slug> branch.
-	if m.Loop == LoopRole {
+	if m.Loop != "" {
 		return frontmatter.Meta{}, fmt.Errorf(
-			"task %s: has loop: role; edit status to active and let the reconciler drive it, or run `spore task role-drive %s`",
-			slug, slug,
+			"task %s: has loop: %s; edit status to active and let the reconciler drive it, or run `spore task role-drive %s`",
+			slug, m.Loop, slug,
 		)
 	}
 	switch m.Status {

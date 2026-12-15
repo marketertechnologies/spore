@@ -30,8 +30,13 @@ coverage:
     go test -covermode=atomic -coverprofile=coverage/coverage.out ./...
     go tool cover -func=coverage/coverage.out | tee coverage/coverage.txt
 
+# Source mode scans the devshell toolchain; binary mode scans the
+# SHIPPED artifact's embedded stdlib. The artifact scan is the gate
+# that catches a false green where the devshell go is patched but
+# buildGoModule still compiles the binary with a vulnerable toolchain.
 vuln:
     govulncheck ./...
+    govulncheck -mode=binary "$(nix build .#spore --no-link --print-out-paths)/bin/spore"
 
 nix-check:
     nix flake check
@@ -44,26 +49,3 @@ go-build:
 
 nix-build:
     nix build .
-
-# release X.Y.Z: bump VERSION, commit, and tag vX.Y.Z. Aborts on a
-# dirty tree, a failing `just check`, or an existing tag. Does NOT
-# push -- inspect the commit + tag, then `git push origin main vX.Y.Z`.
-release VERSION:
-    @if [ -z "$(echo {{VERSION}} | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$')" ]; then \
-      echo "release: version must be X.Y.Z, got {{VERSION}}"; exit 2; \
-    fi
-    @if [ -n "$(git status --porcelain)" ]; then \
-      echo "release: tree is dirty; commit or stash first"; \
-      git status --short; exit 2; \
-    fi
-    @if git rev-parse --verify --quiet "v{{VERSION}}" >/dev/null; then \
-      echo "release: tag v{{VERSION}} already exists"; exit 2; \
-    fi
-    just check
-    echo "{{VERSION}}" > VERSION
-    git add VERSION
-    git commit -m "release: v{{VERSION}}"
-    git tag -a "v{{VERSION}}" -m "v{{VERSION}}"
-    @echo
-    @echo "release: committed VERSION={{VERSION}} and tagged v{{VERSION}}"
-    @echo "next:    git push origin main v{{VERSION}}"

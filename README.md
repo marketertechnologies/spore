@@ -7,48 +7,218 @@
 [![CI](https://github.com/versality/spore/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/versality/spore/actions/workflows/ci.yml)
 [![Coverage](https://codecov.io/gh/versality/spore/branch/main/graph/badge.svg)](https://codecov.io/gh/versality/spore)
 
-Spore is a small, local harness for LLM coding agents. It plants rules,
-task files, hooks, validation gates, and tmux worker sessions into an
-existing repo so agents can work on explicit tasks without turning the
-project into a SaaS workflow.
+A local harness for LLM coding agents. Each project gets one
+coordinator agent and a fleet of worker agents. Every task is a
+`tasks/<slug>.md` file, gets its own git worktree and tmux session, and
+closes only with evidence. Status: beta.
 
-**Status:** beta. The kernel, bootstrap stage gates, fleet coordinator,
-budget tracking, and evidence-gated task closes are in place and are
-being dogfooded on live projects.
+Tmux session names:
 
-## What It Feels Like
+| Session                       | What                           |
+|-------------------------------|--------------------------------|
+| `spore/<project>/coordinator` | the project's coordinator      |
+| `spore/<project>/<slug>`      | one worker per active task     |
+| `spore/pilot/<name>`          | an operator shell on the host  |
 
-Spore keeps agent work inside the repo and tools you already trust. It
-adds just enough structure for agents to take real tasks without hiding
-their work in chat:
+In commands below, `$IP`, `$HOST`, `$NAME`, `$PROJECT` and `$SLUG` are
+placeholders: set them in your shell or replace them.
 
-- tasks are explicit work orders, not remembered prompt context;
-- each active task gets its own git worktree and tmux session;
-- a coordinator starts workers, watches progress, and reaps stale
-  sessions;
-- hooks and lints stop obvious bad moves before task close;
-- done requires evidence: commits, changed files, tests, or a written
-  reason a proof does not apply.
+## Requirements
 
-The result is closer to a disciplined local workshop than a hosted
-agent platform. You can attach to tmux, read the task file, inspect the
-branch, kill the fleet, or run the same checks yourself.
+Workstation (runs `spore infect`):
 
-## Operator Flow
-
-Install the CLI with Nix:
+- Nix with flakes enabled, `ssh`, `ssh-keygen`.
+- The `spore` CLI. Either of:
 
 ```sh
 nix profile install github:versality/spore
+# or from a checkout, Go 1.25+; the commit lets infect pin the host's spore
+go build -ldflags "-X=github.com/versality/spore.buildCommit=$(git rev-parse HEAD)" \
+  -o ~/.local/bin/spore ./cmd/spore
 ```
 
-Or build from a checkout with Go 1.25+:
+A CLI built without the commit makes `spore infect` refuse, because the
+host would get the older spore pinned in the bundled `flake.lock`.
+
+Target host:
+
+- A fresh x86_64 VM, root over SSH by key, able to kexec, disk at
+  `/dev/sda`. `spore infect` wipes it.
+
+## Install on a fresh host
 
 ```sh
-go build -o ~/.local/bin/spore ./cmd/spore
+ssh-keygen -y -f ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub  # .pub must exist
+spore infect $IP \
+  --ssh-key ~/.ssh/id_ed25519 \
+  --hostname $HOST \
+  --repo /path/to/project \
+  --coordinator-agent claude
+ssh -t spore@$IP
 ```
 
-Adopt an existing project:
+What you get:
+
+- NixOS from `bootstrap/flake/`. The same flake is left on the host at
+  `/etc/nixos`, with the config exposed as `#<host>` and
+  `#spore-bootstrap`.
+- The project at `/home/spore/<basename>`, registered in
+  `/etc/nixos/spore-projects.nix`, with its coordinator running.
+- User `spore`: login shell is `spore-attach` (no plain shell prompt,
+  no sudo). Use `root` for admin.
+
+First login on the box, as `spore`:
+
+```sh
+git config --global user.name "<name>"       # the host has no git identity;
+git config --global user.email "<email>"     # commits fail without it
+echo "<token>" | gh auth login --with-token  # browser login fails: no xdg-open
+```
+
+Log the agent in once: attach the coordinator and finish the `claude`
+login in its pane.
+
+Own NixOS config instead of the bundled one: `--flake ./nixos#<attr>`.
+That flake is not copied to `/etc/nixos`. Full flags:
+[docs/infect.md](docs/infect.md).
+
+## Add a project
+
+On the host, as `spore` (from a pilot shell):
+
+```sh
+spore project new /home/spore/$NAME
+```
+
+It runs `git init`, installs the skills under `.claude/skills/`, writes
+`bootstrap/coordinator/role.md`, and adds `.worktrees/` to
+`.gitignore`. It keeps files that already exist. It prints the step
+that registers the project with the host; as root:
+
+```sh
+# 1. add this line to /etc/nixos/spore-projects.nix
+#      "<name>".path = "/home/spore/<name>";
+# 2. apply it
+nixos-rebuild switch --flake /etc/nixos
+```
+
+`switch` drains the running workers of every project, then kills the
+ones still running at the timeout. Run `spore fleet status` as the
+spore user first, and switch when the fleet is idle.
+
+The host's reconciler then starts `spore/<name>/coordinator`. To start
+it before registering:
+
+```sh
+cd /home/spore/$NAME && spore coordinator start
+```
+
+Once the project has a build file (`go.mod`, `package.json`,
+`flake.nix`, ...), write its agent instructions:
+
+```sh
+cd /home/spore/$NAME && spore bootstrap
+```
+
+`spore bootstrap` is re-entrant: each run records the stages it can
+prove and prints the first blocker.
+
+The first agent launch in a new folder shows Claude Code's folder-trust
+prompt. Attach the coordinator and accept it.
+
+## Attach
+
+```sh
+ssh -t spore@$HOST              # the only coordinator, else the pilot shell plus a list
+ssh -t spore@$HOST $PROJECT     # that project's coordinator
+ssh -t spore@$HOST coord        # menu of running coordinators
+ssh -t spore@$HOST pilot $NAME  # private shell at spore/pilot/$NAME
+```
+
+- Detach with `Ctrl-b d`; that ends the SSH session.
+- In a pilot shell, `Ctrl-b s` switches sessions.
+- A second operator with a fixed landing: add to
+  `/home/spore/.ssh/authorized_keys`:
+  `command="/usr/local/bin/spore-attach pilot <name>",no-port-forwarding ssh-ed25519 AAAA...`
+
+## Day to day
+
+Run inside the project directory.
+
+```sh
+spore task new "<title>" --body "<brief>"  # draft task
+spore task start $SLUG                     # worktree + tmux session + agent
+spore task ls                              # everything not done
+spore task tell $SLUG "<message>"          # message a worker (or: coordinator)
+spore task verify $SLUG                    # evidence verdict
+spore task merge $SLUG                     # merge wt/<slug>; refuses on red just check
+spore task done $SLUG                      # close, kill session, remove worktree
+
+spore coordinator status                   # is the coordinator alive
+spore coordinator restart
+
+spore fleet status                         # kill switch + live workers
+spore fleet disable                        # stop spawning (host-wide)
+spore fleet enable
+spore fleet reconcile                      # one reconcile pass now
+
+spore lint                                 # drift, file-size, comment-noise, em-dash
+```
+
+## Rebuild and update
+
+On the host, as root:
+
+```sh
+cd /etc/nixos
+nix flake update spore                                        # take the newest spore
+nixos-rebuild switch --flake /etc/nixos                       # switch, not boot
+readlink -f /run/current-system /nix/var/nix/profiles/system  # must match
+```
+
+`switch` drains running workers first (see "Add a project").
+`nixos-rebuild boot` (or `switch-to-configuration boot`) avoids that but
+only takes effect after a reboot: the profile moves on, the running
+system does not. If the last check prints two different paths, run the
+`switch` again.
+
+### Hosts installed before the shared login shell
+
+The host flake (`/etc/nixos`, or your own copy) is not part of the
+`spore` input, so a spore update does not change it. If its
+`configuration.nix` defines `sporeAttach` with an inline script, the
+spore user keeps the old login: it exits when several coordinators run,
+and tmux servers it starts take it as their default shell. Replace the
+inline script with the shipped one, then switch:
+
+```nix
+sporeAttach = pkgs.writeShellScriptBin "spore-attach" ''
+  export PATH=${lib.makeBinPath [ pkgs.tmux pkgs.gnugrep pkgs.bashInteractive ]}:$PATH
+  exec ${sporePkgs.shims}/bin/spore-attach "$@"
+'';
+```
+
+Until then, keep `set -g default-shell <path to bash>` in the spore
+user's `~/.tmux.conf`.
+
+## Troubleshooting
+
+| Symptom | Check | Fix |
+|---|---|---|
+| `ssh spore@<host>` drops you right away | `ssh root@<host> runuser -u spore -- tmux ls` | update spore and rebuild; old `spore-attach` exits when several coordinators run |
+| Coordinator `died on spawn`, though the agent is on PATH | `tmux show -g default-shell` | if it names `spore-attach`: `tmux set -g default-shell "$(command -v bash)"`, then `spore fleet reconcile` |
+| Change not live after a rebuild | `readlink -f /run/current-system /nix/var/nix/profiles/system` | `nixos-rebuild switch --flake /etc/nixos` |
+| `experimental Nix feature 'nix-command' is disabled` | `nix config show experimental-features` | rebuild with the current bundled flake, or pass `--extra-experimental-features 'nix-command flakes'` |
+| `nixos-rebuild --flake` cannot find the config | `nix eval /etc/nixos#nixosConfigurations --apply builtins.attrNames` | use `#spore-bootstrap`, or set `networking.hostName` in `local.nix` |
+| New project has no coordinator | `grep <name> /etc/nixos/spore-projects.nix` | add it there and rebuild, or `spore coordinator start` in the project |
+| `unable to auto-detect email address` | `git config --global user.email` | set `user.name` and `user.email` |
+| `gh` missing or not logged in | `gh auth status` | rebuild (the flake installs `gh`), then `gh auth login --with-token` |
+| Agent stuck on a trust or login prompt | `ssh -t spore@<host> <project>` | answer it in the pane |
+| Workers not spawning | `spore fleet status` | `spore fleet enable && spore fleet reconcile` |
+
+## Adopt an existing repo
+
+Spore also runs in a repo on a machine you already have:
 
 ```sh
 cd /path/to/project
@@ -78,58 +248,10 @@ spore fleet enable
 spore fleet reconcile
 ```
 
-Worker sessions live under tmux names like
-`spore/<project>/<slug>`. The coordinator session is
-`spore/<project>/coordinator`.
+## Codex coordinator
 
-Fresh-server install uses nixos-anywhere:
-
-```sh
-spore infect 203.0.113.7 --ssh-key ~/.ssh/id_ed25519
-```
-
-`spore infect` is destructive: it wipes the target host and installs
-NixOS over SSH. Point it only at a freshly provisioned Linux VM that is
-root-reachable over SSH, can kexec, and has no data worth keeping. The
-machine running spore needs Nix with flakes enabled plus `ssh` and
-`ssh-keygen` on PATH.
-
-The `--ssh-key` value is the private key nixos-anywhere uses to log
-into the target during install. Its `.pub` sibling must exist because
-spore writes that public key into the installed system for post-install
-root SSH access:
-
-```sh
-ssh-keygen -y -f ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub
-```
-
-By default spore stages the bundled minimal flake from
-`bootstrap/flake/`. Pass `--flake <path-or-attr>` when the target needs
-your own NixOS config, disk layout, packages, or host settings:
-
-```sh
-spore infect 203.0.113.7 \
-  --ssh-key ~/.ssh/id_ed25519 \
-  --flake ./nixos#web-1
-```
-
-The kickstart path is one command that installs NixOS, copies the
-current repo to the box, and starts the coordinator handoff surface
-under the `spore` user. Choose the initial coordinator provider and
-model explicitly:
-
-```sh
-spore infect 203.0.113.7 \
-  --ssh-key ~/.ssh/id_ed25519 \
-  --repo /path/to/project \
-  --coordinator-agent claude \
-  --coordinator-model sonnet
-
-ssh -t spore@203.0.113.7
-```
-
-For a Codex-backed coordinator, use the Codex provider, model, and
-reasoning effort instead:
+For a Codex-backed coordinator at install, use the Codex provider,
+model, and reasoning effort:
 
 ```sh
 spore infect 203.0.113.7 \
@@ -293,7 +415,7 @@ Use the flake dev shell for the toolchain used by CI:
 
 ```sh
 nix develop
-just check
+just check  # fmt, vet, golangci-lint, spore lint, go test, govulncheck, nix flake check
 just build
 ```
 
@@ -360,18 +482,18 @@ Main extension points:
 
 ## Docs
 
-- [docs/design.md](docs/design.md) - origin, design rationale, and
-  unresolved tradeoffs.
-- [docs/worker-dispatch.md](docs/worker-dispatch.md) - why workers
-  are spawned through tmux and how the merge close path works.
-- [docs/evidence.md](docs/evidence.md) - the evidence contract for
-  task close gates.
-- [docs/budget.md](docs/budget.md) - rolling Anthropic spend tracking
-  and budget advice.
-- [bootstrap/README.md](bootstrap/README.md) - bootstrap layout,
-  skills, stage runbooks, and smoke test.
+- [docs/infect.md](docs/infect.md): `spore infect` flags and failures.
+- [docs/configuration.md](docs/configuration.md): `spore.toml`
+  worker mix, matter plugins (Linear), graceful deploys.
+- [docs/design.md](docs/design.md): design rationale.
+- [docs/worker-dispatch.md](docs/worker-dispatch.md): worker spawn and
+  merge path.
+- [docs/evidence.md](docs/evidence.md): the evidence contract for
+  closing tasks.
+- [docs/budget.md](docs/budget.md): spend tracking.
+- [bootstrap/README.md](bootstrap/README.md): bootstrap stages and
+  skills.
 
 ## License
 
-Spore is licensed under the Apache License, Version 2.0. See
-[LICENSE](LICENSE) for the full text.
+Apache License 2.0. See [LICENSE](LICENSE).

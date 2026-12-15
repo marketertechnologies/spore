@@ -13,7 +13,9 @@ import (
 
 	"github.com/versality/spore/codexpolicy"
 	"github.com/versality/spore/evidence"
+	"github.com/versality/spore/internal/agentenv"
 	"github.com/versality/spore/internal/editor"
+	"github.com/versality/spore/internal/hooks"
 	"github.com/versality/spore/internal/matter"
 	"github.com/versality/spore/internal/task/frontmatter"
 )
@@ -30,7 +32,7 @@ const EvidenceWarnOnlyEnv = "SPORE_EVIDENCE_WARN_ONLY"
 // defaultAgentBinary when unset. Codex workers never use it.
 const AgentBinaryEnv = "SPORE_AGENT_BINARY"
 
-const defaultAgentBinary = "claude-code"
+const defaultAgentBinary = "claude"
 
 // CodexModelEnv optionally pins the model for `agent: codex` task
 // launches. Empty lets the codex CLI use its own default.
@@ -39,15 +41,6 @@ const CodexModelEnv = "SPORE_CODEX_MODEL"
 // CodexBinEnv replaces the codex executable in worker and role-pane
 // launches (and the inbox sidecar, see hooks.CodexBin).
 const CodexBinEnv = "SPORE_CODEX_BIN"
-
-// Ensure makes sure the wt/<slug> branch, worktree, and tmux session
-// for slug exist. Idempotent: missing pieces get created, present
-// ones are left alone. Status is not touched. Used by the fleet
-// reconciler to bring an active task into the running state without
-// flipping its status.
-func Ensure(tasksDir, slug string) (string, error) {
-	return ensureSession(tasksDir, slug)
-}
 
 // EnsureWorktree creates the wt/<slug> branch and worktree under
 // `<projectRoot>/.worktrees/<slug>/` when missing, without spawning the
@@ -80,6 +73,15 @@ func EnsureWorktree(tasksDir, slug string) (string, error) {
 		return "", fmt.Errorf("copy brief: %w", err)
 	}
 	return worktree, nil
+}
+
+// Ensure makes sure the wt/<slug> branch, worktree, and tmux session
+// for slug exist. Idempotent: missing pieces get created, present
+// ones are left alone. Status is not touched. Used by the fleet
+// reconciler to bring an active task into the running state without
+// flipping its status.
+func Ensure(tasksDir, slug string) (string, error) {
+	return ensureSession(tasksDir, slug)
 }
 
 // Reap kills every tmux session matching slug for the project (the
@@ -266,6 +268,13 @@ func Done(tasksDir, slug string, force bool) error {
 	readyMarker := filepath.Join(RoleTaskDir(projectRoot, slug), "state", "ready")
 	if err := os.Remove(readyMarker); err != nil && !os.IsNotExist(err) {
 		fmt.Fprintf(os.Stderr, "spore task done %s: rm %s: %v\n", slug, readyMarker, err)
+	}
+	// Only a direct child of .spore/: a slug such as "" or "../x"
+	// resolves elsewhere.
+	if dir := RoleTaskDir(projectRoot, slug); filepath.Dir(dir) == filepath.Join(projectRoot, RoleTaskRoot) {
+		if err := archiveRoleTaskDir(projectRoot, slug, time.Now()); err != nil {
+			fmt.Fprintf(os.Stderr, "spore task done %s: archive %s: %v\n", slug, dir, err)
+		}
 	}
 	return nil
 }
@@ -494,7 +503,7 @@ func ensureSession(tasksDir, slug string) (string, error) {
 	if hasSession(session) {
 		return session, nil
 	}
-	agent, err := workerAgentCommand(meta)
+	script, err := workerLaunchCommand(projectRoot, slug, meta, briefRelPath(tasksDir, slug))
 	if err != nil {
 		return "", err
 	}
@@ -502,21 +511,42 @@ func ensureSession(tasksDir, slug string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	prelude := LoadPreStart(projectRoot).Prelude(projectRoot, slug, "worker")
-	if meta.Agent == "codex" {
-		args = append(args, codexWorkerShellCommand(prelude, agent, briefRelPath(tasksDir, slug)))
-	} else {
-		args = append(args, workerShellCommand(prelude, agent))
+	project, err := ProjectName(projectRoot)
+	if err != nil {
+		return "", err
 	}
-	out, err := exec.Command("tmux", args...).CombinedOutput()
+	projectEnv, envMsgs, err := agentenv.Load(project)
+	for _, m := range envMsgs {
+		fmt.Fprintf(os.Stderr, "agent.env: %s\n", m)
+	}
+	if err != nil {
+		return "", err
+	}
+	args = append(args, agentenv.TmuxArgs(projectEnv)...)
+	out, err := TmuxNewSession(args, script).CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("tmux new-session: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	if pane := SessionPaneID(session); pane != "" {
+		inbox, err := InboxDirForProject(projectRoot, slug)
+		if err == nil {
+			err = hooks.RecordInboxOwner(inbox, pane)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "spore: record inbox owner for %s: %v\n", slug, err)
+		}
+	}
+	// tmux registers the session before its shell execs the agent, so
+	// new-session succeeds even for a binary that does not exist.
+	time.Sleep(SpawnSettleDelay)
+	if SessionPaneID(session) == "" {
+		return "", fmt.Errorf("worker session %s died on spawn (command=%q): check %s and that the binary is on PATH", session, script, AgentBinaryEnv)
 	}
 	return session, nil
 }
 
-// workerSessionArgs builds the `tmux new-session` argv for a worker,
-// minus the trailing agent command.
+// workerSessionArgs builds the `tmux new-session` options for a
+// worker, minus the subcommand and the trailing agent command.
 func workerSessionArgs(projectRoot, slug, session, worktree string) ([]string, error) {
 	project, err := ProjectName(projectRoot)
 	if err != nil {
@@ -531,7 +561,7 @@ func workerSessionArgs(projectRoot, slug, session, worktree string) ([]string, e
 		return nil, err
 	}
 	args := []string{
-		"new-session", "-d",
+		"-d",
 		"-s", session,
 		"-c", worktree,
 		"-e", "SPORE_TASK_SLUG=" + slug,
@@ -544,6 +574,21 @@ func workerSessionArgs(projectRoot, slug, session, worktree string) ([]string, e
 		args = append(args, "-e", "SPORE_ACCOUNT_TIER="+tier)
 	}
 	return args, nil
+}
+
+// SpawnSettleDelay is the wait between tmux new-session and the check
+// that the agent is still running. Same window as the coordinator's.
+const SpawnSettleDelay = 300 * time.Millisecond
+
+// SessionPaneID returns the active pane of the exactly-named session, or "" when
+// no such session exists. A bare -t name would also match a session that
+// merely starts with it.
+func SessionPaneID(session string) string {
+	out, err := exec.Command("tmux", "display-message", "-p", "-t", "="+session+":", "#{pane_id}").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 func readTaskMeta(tasksDir, slug string) (frontmatter.Meta, error) {

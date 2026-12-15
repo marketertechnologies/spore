@@ -139,11 +139,26 @@ in the consumer repo:
 | `pr_flow` | `draft` turns the flow on; absent or `off` keeps the files-only loop exactly as before |
 | `app_id`, `installation_id` | integers from step 2 |
 | `private_key` | path to the PEM; a leading `~/` expands |
-| `operator_login` | your GitHub login: PR assignee and the only approver |
+| `operator_login` | your GitHub login: PR assignee and the only approver; also assigned to every PR that `spore gh exec -- gh pr create` opens without its own `--assignee`/`-a` (see below) |
 | `commit_name`, `commit_email` | engineer commit identity (see below) |
 | `api_url` | optional REST root for the token mint; default `https://api.github.com`. Untested against GitHub Enterprise Server: `GH_ENTERPRISE_TOKEN` is set for gh, but no GHES run has verified the flow |
 
 `spore gh config` prints the file; `--set key=` deletes a key.
+
+### Which project
+
+Every `spore gh` subcommand acts on one project's `github.toml`. It is
+`--project <path>` when given, else `$SPORE_PROJECT_ROOT`, else the
+repo holding the cwd. When `$SPORE_PROJECT_ROOT` is set and the cwd is
+inside a different git repo, `spore gh config` and `spore gh token`
+exit non-zero and name both roots instead of using the env project's
+file; pass `--project` to choose. `spore gh exec` does not refuse: its
+cwd is often a throwaway https clone of another repo, so it uses
+`$SPORE_PROJECT_ROOT`. A worktree of the same project, or a cwd outside any git repo,
+is not a mismatch. `--project` is resolved against the cwd (so `.`
+and `../other` work) and must be inside a git repo; a typo or a plain
+directory is refused rather than creating a new project's file. In `spore gh exec`, `--project` is read only before
+the command; after `--` it belongs to the child.
 
 ## Commit identity
 
@@ -166,7 +181,20 @@ flow was turned on keep their old identity until respawned.
   through `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` /
   `GIT_CONFIG_VALUE_n`, after an empty `credential.helper` that
   clears your own helpers. Both `gh` and `git push` over https then
-  act as the app.
+  act as the app. It checks the `origin` of the repo in the current
+  directory and refuses an ssh URL; a repo without an `origin` is not
+  checked.
+- When `operator_login` is set and the command is `gh pr create` (or
+  `gh pr new`) with no `--assignee`/`-a`, spore reads the PR URL gh
+  prints and then runs `gh pr edit <url> --add-assignee
+  <operator_login>`. A failed assign only prints a warning; the exit
+  code is the create's. It is a second call on purpose: on github.com
+  `gh pr create --assignee` opens the PR first and assigns after, so an
+  assignee gh cannot set fails a create that already happened. While
+  this runs, gh's stdout is a pipe, so `gh pr create` does not prompt:
+  pass `--title`/`--body` or `--fill`. Only a direct `gh` argv is
+  seen; `sh -c "gh pr create ..."` is not assigned. GitHub may accept
+  an assignee without write access and assign nobody, with no error.
 
 ## Limits (v1)
 

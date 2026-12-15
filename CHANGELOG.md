@@ -2,6 +2,117 @@
 
 ## Unreleased
 
+- Loop role panes of any role are metered by `spore worker token-monitor`,
+  not only `engineer` and `reviewer`: a custom loop step's pane gets the
+  worker bands with generic wrap steps (commit to the task branch, write
+  the step output under `$SPORE_TASK_DIR` only if complete). The wrap
+  kills the pane's own session by `SPORE_ROLE_SESSION`, and a role pane
+  never falls back to the newest transcript in the shared worktree.
+- `spore task done` moves `.spore/<slug>/` to
+  `.spore/.done/<slug>-<UTC timestamp>/` after clearing `state/ready`.
+  The finished task's spec, rounds and summary stay on disk, and a later
+  task reusing the slug starts its loop from round 1 with its own spec.
+- Reconcile keeps the worker and the loop panes of a task whose file
+  does not parse, instead of reaping them on one bad edit. Only active
+  workers count toward `max_workers`. A worker that dies within ten
+  minutes of its spawn backs off (1 minute, doubling to 30) before the
+  next spawn, recorded in `fleet-spawns.json`. A coordinator that will
+  not spawn no longer ends the pass. Workers default to `claude` (no
+  `claude-code` binary exists) and a worker that dies on spawn is
+  reported.
+- Role-loop notices go to the coordinator inbox resolved from the project
+  root and state dir settings, not from the project basename.
+- `agent.env` reaches every session spore spawns: the coordinator and
+  workers as well as loop role panes. See `docs/agent-env.md`.
+- Spore runs its tmux pane commands as `bash -c` argv, never through the
+  server's `default-shell`, so a server started with `spore-attach` as
+  its shell still spawns sessions. A `guard-tmux.pl` PreToolUse hook
+  denies a bare `tmux kill-server` and scratch sessions on the real
+  server; the handover settings deny `SendMessage` and `ListAgents`.
+- Inbox delivery is acknowledged: a drained batch sits in `.pending/`
+  until the agent's turn acks it, and the reconciler's lost-wakeup
+  watchdog (`[coordinator] inbox_watchdog_escalate_after`) re-delivers
+  and escalates an unacknowledged batch. One `watch-inbox` runs per
+  Claude session. `spore task tell` refuses a slug nothing watches. See
+  `docs/inbox-delivery.md`.
+- A project with no coordinator role file boots its coordinator with the
+  role embedded in the binary.
+- `[coordinator] soft_cap` / `hard_cap` (or `SPORE_COORDINATOR_SOFT_CAP`
+  / `SPORE_COORDINATOR_HARD_CAP`) set the coordinator token caps. A soft
+  cap at or above the hard cap is scaled down, and a hard cap raised past
+  the force cap moves the force cap up with it. An unknown
+  `[coordinator]` key is a warning, not a parse failure. See
+  `docs/configuration.md`.
+- `spore project new <dir>` creates a spore-managed project and prints
+  its host registration line. `ssh -t spore@<host>` attaches the only
+  coordinator, or lands in the pilot shell listing them when several
+  run; `ssh -t spore@<host> <project>` and `coord` pick one. `spore
+  infect` leaves the install flake on the host at `/etc/nixos`, exposed
+  under the host name, with flakes and `gh` enabled.
+- `spore gh --project <path>` picks the project; `config` and `token`
+  refuse when `SPORE_PROJECT_ROOT` and the cwd name different repos.
+  `spore gh exec -- gh pr create` assigns `operator_login` when the
+  command names no assignee.
+- `spore watch prs|releases|slack` watches PR checks (including a
+  one-click release gate's stopped status), upstream releases and a
+  Slack channel from a timer and tells the coordinator. Configured per
+  project in `watch.toml`. New skills `triaging-a-watched-slack-thread`
+  and `investigating-a-reported-bug`; new recipes `slack-post` and
+  `postgres-readonly-replica`.
+- `spore dream` digests the host's session transcripts overnight into
+  proposed rule, preference and skill changes, gated by an adversarial
+  reviewer, with `runs`, `revert` and `rewind`. `spore eval` runs a
+  sandboxed agent against named scenarios and grades the result.
+- `spore budget daily` records weekly quota use against elapsed week,
+  and `spore budget room` answers room / no-room / unknown; a timer
+  template ships in the shims package. Budget never rotates the Claude
+  login: a `/usage` 401 reads as unavailable.
+- `spore research` improves one skill or loop role body overnight with a
+  sandboxed editor and a locked judge (`spore eval judge`), keeping only
+  edits confirmed better; bubblewrap isolation on NixOS. See
+  `docs/autoresearch.md`.
+- `verify-done` recognises a GitHub PR merge commit. The PR watcher
+  keeps dedup keys while their PR head is open.
+- New bundled skills adapted from mattpocock/skills (MIT):
+  `reviewing-against-the-brief`, `running-a-harness-retro`,
+  `building-a-repro-loop`. `scripts/cc-upgrade-smoke.sh` smoke-checks a
+  Claude Code upgrade (`docs/cc-upgrade-smoke.md`).
+- Rules: worker TDD (acceptance suite red before implementation),
+  terser reply shape, untracked implementation plans, never a bare
+  `tmux kill-server`. Two orphaned rule fragments are gone.
+
+- `push-and-open-pr` and the role-loop PR mirror work on an ssh
+  origin. A `git@github.com:o/r.git` or `ssh://git@github.com/o/r.git`
+  origin is pushed to `https://github.com/o/r.git` by URL, which the
+  GitHub App token can authenticate, without touching any remote
+  config. `remote.origin.pushurl` is honored before `url` (a fork
+  workflow pushes to the fork, and gh is pinned there). When origin
+  carries several urls, the first https one wins, so an extra ssh url
+  is never tried. The github.com host matches in any case, and
+  `git@github.com:/o/r.git` is accepted. An ssh origin on another host
+  or an ssh config alias fails with an error naming the host and
+  saying to set an https `remote.origin.pushurl`. The app push never
+  leaves over ssh: a `url.<base>.insteadOf` or `pushInsteadOf` rule
+  that rewrites the https URL to ssh is refused.
+- Loop state under `.spore/` is git-excluded. Spore adds `.spore/` to
+  the repo's `info/exclude` (in the common git dir, so a linked
+  worktree updates the main repo's) when it first creates `.spore/`.
+  Loop files no longer show as untracked and trip a
+  `git status --porcelain` done check. The tracked `.gitignore` is not
+  touched. Only a project root that is the top of its own repo is
+  excluded (a plain dir inside a parent repo, or an exported
+  `GIT_DIR`, never writes another repo's exclude), and an exclude
+  spore cannot write is logged without blocking a drive or a spawn.
+- Loop files take `pr_footer = false` to drop the "Dispatched by ...
+  merges." footer from PR bodies opened by `push-and-open-pr` or the
+  draft-PR mirror. Absent, the footer stays.
+- `summary = true` on a custom loop writes `summary.md` from that
+  loop's own agent steps (one section per step, each round's output)
+  instead of an empty dev-loop review summary. Only the loop named
+  `dev` gets the dev review summary. The summary is rewritten when an
+  output's content changes, not only its round count. The dev loop's
+  summary is unchanged.
+
 - Role loop: role bodies (`engineer.md`, `reviewer.md`,
   `reviewer-code-review.md`) ship embedded in the binary. A project's
   `bootstrap/roles/<name>.md` still overrides the bundled body; with
@@ -15,6 +126,51 @@
   (pin `mode = "fleet"` to keep the old pairing); symlinked
   `bootstrap/roles/*.md` files pointing into a spore checkout can be
   removed so the installed release's bodies apply.
+
+- Configurable task loops. A task with `loop: <name>` in its
+  frontmatter is driven through the steps of
+  `bootstrap/loops/<name>.toml` on every fleet reconcile: each `agent`
+  step runs in its own pane with its own role body, `action` steps run
+  kernel actions (`notify-coordinator`, `push-and-open-pr`), and `next`
+  entries route on the step's verdict, including back to an earlier
+  step with `return = true` and a `max_rounds` cap that escalates.
+  Done conditions can be a file, a verdict or a `command` check run in
+  the task worktree. Two loops ship: `dev` (the engineer, reviewer A,
+  reviewer B role loop, now expressed as a loop file; `loop: role`
+  still means it) and a small `example`. A project file of the same
+  name overrides a bundled one. The loop interpreter replaces
+  `derivePhase`. See `docs/role-loop.md` and
+  `docs/todo/configurable-loops.md`.
+  - Each step pane's first prompt starts with a note (`SPORE_STEP_NOTE`)
+    naming its output path, round, keys and author, overriding the
+    role body; wakes name the round to write too.
+  - `spore task status <slug>` prints the task's own loop, step, round
+    and state. `spore task start` refuses a task with any `loop:`
+    value, not only `role`.
+  - A failed command check reruns only when the step output or the
+    task branch changes, never counts toward `max_rounds`, and a newer
+    round replaces a held one. Held steps are reported once.
+  - Reconcile reaps the loop panes of tasks that are done, deleted or
+    in any status but active, paused or blocked, and never drives one
+    slug twice at once.
+
+- Worker network isolation: `[worker] isolate_network = true` in
+  `spore.toml` runs each worker and loop role pane in its own `pasta`
+  network namespace, so parallel agents can bind the same ports.
+  With a `[fleet] pre_start` hook the hook runs inside the namespace
+  with the agent. A missing `pasta` fails the spawn loudly. The spore
+  flake now ships `passt`. Default off. See
+  `docs/worker-network-isolation.md`.
+
+- Role-pane spawn backoff: a loop role pane that dies within ten
+  minutes of its spawn waits 1 minute, doubling to 30, before the next
+  spawn, instead of respawning on every tick. Kept per pane in
+  `role-spawns.json` in the project state dir.
+
+- Role-pane `agent.env`: loop role panes get the variables in
+  `$XDG_CONFIG_HOME/spore/<project>/agent.env`, so one project's
+  agents can run under another account or endpoint. Reserved
+  `SPORE_*` and `WT_*` keys are dropped; values never reach logs.
 
 - Role loop: a PR adopted from before the loop (an open PR already on
   the task branch) now gets the operator added as assignee
