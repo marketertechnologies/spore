@@ -35,6 +35,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -68,13 +69,17 @@ type oauthBlock struct {
 
 type credentialsFile struct {
 	path  string
-	raw   map[string]json.RawMessage
 	oauth oauthBlock
 }
 
+// oauthCredsPath follows claude's own lookup (CLAUDE_CONFIG_DIR, then
+// ~/.claude), so the endpoint and the daily probe read one account.
 func oauthCredsPath() string {
 	if p := os.Getenv("AGENT_BUDGET_CREDS"); p != "" {
 		return p
+	}
+	if d := os.Getenv("CLAUDE_CONFIG_DIR"); d != "" {
+		return filepath.Join(d, ".credentials.json")
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -92,51 +97,13 @@ func loadCredentials(path string) (*credentialsFile, error) {
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
-	cf := &credentialsFile{path: path, raw: raw}
+	cf := &credentialsFile{path: path}
 	if v, ok := raw["claudeAiOauth"]; ok {
 		if err := json.Unmarshal(v, &cf.oauth); err != nil {
 			return nil, fmt.Errorf("parse claudeAiOauth: %w", err)
 		}
 	}
 	return cf, nil
-}
-
-// writeBack serialises cf back to disk via mktemp + rename, preserving
-// every other top-level key (mcpOAuth, ...) verbatim. 0600.
-func (cf *credentialsFile) writeBack() error {
-	enc, err := json.Marshal(cf.oauth)
-	if err != nil {
-		return err
-	}
-	cf.raw["claudeAiOauth"] = enc
-	out, err := json.MarshalIndent(cf.raw, "", "  ")
-	if err != nil {
-		return err
-	}
-	out = append(out, '\n')
-
-	dir := filepath.Dir(cf.path)
-	tmp, err := os.CreateTemp(dir, ".credentials.*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := func() { _ = os.Remove(tmpName) }
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return err
-	}
-	if _, err := tmp.Write(out); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		cleanup()
-		return err
-	}
-	return os.Rename(tmpName, cf.path)
 }
 
 type usageWindow struct {
@@ -147,6 +114,61 @@ type usageWindow struct {
 type usageResponse struct {
 	FiveHour usageWindow `json:"five_hour"`
 	SevenDay usageWindow `json:"seven_day"`
+}
+
+// usageBody is the decode side of usageResponse. Its pointer fields let
+// a missing or null window read as absent instead of 0%, and limits
+// stays raw because it is optional and its shape is undocumented.
+type usageBody struct {
+	FiveHour *usageBodyWindow `json:"five_hour"`
+	SevenDay *usageBodyWindow `json:"seven_day"`
+	Limits   json.RawMessage  `json:"limits"`
+}
+
+type usageBodyWindow struct {
+	Utilization *float64 `json:"utilization"`
+	ResetsAt    *string  `json:"resets_at"`
+}
+
+func validPercent(v float64) bool { return v >= 0 && v <= 100 }
+
+func decodeUsageBody(body []byte) (*usageBody, error) {
+	var ub usageBody
+	if err := json.Unmarshal(body, &ub); err != nil {
+		return nil, fmt.Errorf("decode: %w", err)
+	}
+	w := ub.SevenDay
+	if w == nil || w.Utilization == nil {
+		return nil, errors.New("response has no seven_day utilization")
+	}
+	// Above 100 is kept: an exhausted account is real data for refresh.
+	// daily's own check still demands 0..100 before it judges room.
+	if u := *w.Utilization; !(u >= 0) || math.IsInf(u, 1) {
+		return nil, fmt.Errorf("seven_day utilization %v is not a percentage", u)
+	}
+	return &ub, nil
+}
+
+func (w *usageBodyWindow) window() usageWindow {
+	var out usageWindow
+	if w == nil {
+		return out
+	}
+	if w.Utilization != nil {
+		out.Utilization = *w.Utilization
+	}
+	if w.ResetsAt != nil {
+		out.ResetsAt = *w.ResetsAt
+	}
+	return out
+}
+
+func decodeUsageResponse(body []byte) (*usageResponse, error) {
+	ub, err := decodeUsageBody(body)
+	if err != nil {
+		return nil, err
+	}
+	return &usageResponse{FiveHour: ub.FiveHour.window(), SevenDay: ub.SevenDay.window()}, nil
 }
 
 type usageSnapshot struct {
@@ -193,11 +215,25 @@ func ActiveTier() error {
 	return nil
 }
 
-// fetchUsage hits /usage, refreshing the access token once on a 401 if
-// a refresh token is available. Returns (nil, err) for any non-2xx
-// outcome the caller cannot recover from; that's the signal to fall
-// back to transcripts.
+// fetchUsage hits /usage with the access token in the credentials file.
+// It never refreshes the token or writes the file: that login belongs
+// to Claude Code, and a rotated refresh token here invalidates the one
+// every running session holds. Returns (nil, err) for any non-2xx
+// outcome, including a 401; that's the signal to fall back to
+// transcripts.
 func fetchUsage(ctx context.Context, now time.Time) (*usageResponse, error) {
+	body, err := fetchUsageBody(ctx, now)
+	if err != nil {
+		return nil, err
+	}
+	ur, err := decodeUsageResponse(body)
+	if err != nil {
+		return nil, fmt.Errorf("usage: %w", err)
+	}
+	return ur, nil
+}
+
+func fetchUsageBody(ctx context.Context, now time.Time) ([]byte, error) {
 	path := oauthCredsPath()
 	if path == "" {
 		return nil, errors.New("oauth credentials path unresolved")
@@ -214,23 +250,13 @@ func fetchUsage(ctx context.Context, now time.Time) (*usageResponse, error) {
 	if err != nil {
 		return nil, err
 	}
-	if code == http.StatusUnauthorized && cf.oauth.RefreshToken != "" {
-		if rerr := refreshOAuthToken(ctx, cf, now); rerr != nil {
-			return nil, fmt.Errorf("oauth refresh after 401: %w", rerr)
-		}
-		body, code, err = callUsage(ctx, cf.oauth.AccessToken)
-		if err != nil {
-			return nil, err
-		}
+	if code == http.StatusUnauthorized {
+		return nil, errors.New("usage: HTTP 401: access token expired; Claude Code refreshes its own login")
 	}
 	if code != http.StatusOK {
 		return nil, fmt.Errorf("usage: HTTP %d", code)
 	}
-	var ur usageResponse
-	if err := json.Unmarshal(body, &ur); err != nil {
-		return nil, fmt.Errorf("usage decode: %w", err)
-	}
-	return &ur, nil
+	return body, nil
 }
 
 func callUsage(ctx context.Context, accessToken string) ([]byte, int, error) {
@@ -259,8 +285,8 @@ type tokenRefreshResponse struct {
 }
 
 // callTokenRefresh exchanges a refresh token for a new access token.
-// Shared by refreshOAuthToken (credentials file path) and
-// fetchUsageForFile (account store path).
+// Only fetchUsageForFile (spore's own account store) uses it; Claude
+// Code's credentials file is never refreshed from here.
 func callTokenRefresh(ctx context.Context, refreshToken string) (*tokenRefreshResponse, error) {
 	payload, err := json.Marshal(map[string]string{
 		"grant_type":    "refresh_token",
@@ -298,25 +324,6 @@ func callTokenRefresh(ctx context.Context, refreshToken string) (*tokenRefreshRe
 		return nil, errors.New("oauth refresh: empty access_token or expires_in")
 	}
 	return &out, nil
-}
-
-func refreshOAuthToken(ctx context.Context, cf *credentialsFile, now time.Time) error {
-	if cf.oauth.RefreshToken == "" {
-		return errors.New("no refresh token")
-	}
-	out, err := callTokenRefresh(ctx, cf.oauth.RefreshToken)
-	if err != nil {
-		return err
-	}
-	cf.oauth.AccessToken = out.AccessToken
-	if out.RefreshToken != "" {
-		cf.oauth.RefreshToken = out.RefreshToken
-	}
-	cf.oauth.ExpiresAt = now.UnixMilli() + out.ExpiresIn*1000
-	if out.Scope != "" {
-		cf.oauth.Scopes = strings.Fields(out.Scope)
-	}
-	return cf.writeBack()
 }
 
 // usageWindowState materialises one /usage window into the on-disk
@@ -465,12 +472,12 @@ func fetchUsageForFile(ctx context.Context, path string, now time.Time) (*accoun
 	if code != http.StatusOK {
 		return nil, fmt.Errorf("usage for %s: HTTP %d", filepath.Base(path), code)
 	}
-	var ur usageResponse
-	if err := json.Unmarshal(body, &ur); err != nil {
-		return nil, fmt.Errorf("usage decode for %s: %w", filepath.Base(path), err)
+	ur, err := decodeUsageResponse(body)
+	if err != nil {
+		return nil, fmt.Errorf("usage for %s: %w", filepath.Base(path), err)
 	}
 	return &accountUsageResult{
-		Usage: &ur,
+		Usage: ur,
 		Tier:  normalizeTier(block.SubscriptionType),
 	}, nil
 }
@@ -689,15 +696,6 @@ func DebugUsage() error {
 	body, code, err := callUsage(context.Background(), cf.oauth.AccessToken)
 	if err != nil {
 		return err
-	}
-	if code == http.StatusUnauthorized && cf.oauth.RefreshToken != "" {
-		if rerr := refreshOAuthToken(context.Background(), cf, now); rerr != nil {
-			return fmt.Errorf("oauth refresh after 401: %w", rerr)
-		}
-		body, code, err = callUsage(context.Background(), cf.oauth.AccessToken)
-		if err != nil {
-			return err
-		}
 	}
 	fmt.Printf("HTTP %d at %s\n", code, now.Format(time.RFC3339Nano))
 	fmt.Println("--- raw body ---")
