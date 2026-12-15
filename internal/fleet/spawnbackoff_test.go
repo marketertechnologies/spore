@@ -8,6 +8,7 @@ import (
 func TestSpawnBackoffDoublesPerQuickDeathAndResetsOnALongRun(t *testing.T) {
 	b := &spawnBackoff{recs: map[string]*spawnRecord{}}
 	t0 := time.Date(2026, 11, 11, 12, 0, 0, 0, time.UTC)
+	active := map[string]bool{"w": true}
 
 	if d := b.wait("w", t0); d != 0 {
 		t.Fatalf("first spawn waits %s, want 0", d)
@@ -29,8 +30,7 @@ func TestSpawnBackoffDoublesPerQuickDeathAndResetsOnALongRun(t *testing.T) {
 	}
 
 	b.spawned("w", t0.Add(7*time.Minute))
-	// The pane outlived quickDeathWindow: the liveness check forgets it.
-	b.forget("w")
+	b.prune(map[string]bool{"w": true}, active, t0.Add(20*time.Minute))
 	if d := b.wait("w", t0.Add(20*time.Minute)); d != 0 {
 		t.Fatalf("a worker that ran past the quick-death window still backs off %s", d)
 	}

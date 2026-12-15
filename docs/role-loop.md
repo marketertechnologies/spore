@@ -136,12 +136,7 @@ body.
 When `[fleet] account_tier` is set in spore.toml, panes also get
 `SPORE_ACCOUNT_TIER`, and `spore worker token-monitor` meters them
 with the same three bands as workers (soft warn, finish-unit, force)
-at the same tier-keyed caps. The wrap instructions are role-shaped:
-commit in-flight work to the task branch, write the phase artifact
-only if it is complete, then kill the pane session; the drive loop
-respawns the phase's pane on its next tick and it resumes from the
-branch plus artifacts. The soft warn fires once per session via a
-marker at `.spore/<slug>/state/token-monitor/<session_id>.soft`.
+at the same tier-keyed caps (see "Spawn hardening").
 
 ### Reviewer slots
 
@@ -352,38 +347,49 @@ and merge with `spore task merge <slug>`. Then run:
 
 Done flips the status, kills the homogeneous worker session, removes
 the worktree and the `wt/<slug>` branch, deletes `tasks/<slug>.md`,
-and clears the `state/ready` marker. It refuses while the branch has
-unmerged commits (`--force` discards them).
-
-The rest of `.spore/<slug>/` is preserved: `spec.md`, `responses/`,
-`reviews/`, `summary.md`, and the remaining state markers stay on
-disk as the task's audit trail.
+clears the `state/ready` marker and moves the rest of `.spore/<slug>/`
+(spec cache, responses, reviews, summary, state markers) to
+`.spore/.done/<slug>-<UTC timestamp>/`. The task's record stays on
+disk there, and a later task reusing the slug starts its loop from
+round 1 with its own spec. It refuses while the branch has unmerged
+commits (`--force` discards them).
 
 Done does not kill role panes itself: its session cleanup matches
 `<project>/<slug>` at a name boundary, which `spore-role/...` names
 never hit. The next reconcile pass does. It reaps every
 `spore-role/<project>/<slug>/*` pane whose task is done, deleted or in
 an unknown state, the rule generic workers follow; panes of active,
-paused and blocked tasks are kept. On the normal path the
+paused, blocked and unparseable tasks are kept. On the normal path the
 done tick already reaped them; an abandoned escalated task's panes go
 on the first pass after its status leaves active for done.
 
 ## Spawn hardening
 
-Role panes are hardened at spawn. Their tmux session carries the
-project's `agent.env` entries (`$XDG_CONFIG_HOME/spore/<project>/agent.env`)
-after spore's own `-e` flags; reserved `SPORE_*` and `WT_*` keys are
-dropped. With `[worker] isolate_network = true` the agent runs under
-`pasta`, as workers do (see `docs/worker-network-isolation.md`); a
-missing `pasta` refuses the spawn instead of running the pane
-unisolated. A pane that dies within ten minutes of its spawn
+Role panes get the same spawn treatment as generic workers. Their
+tmux session carries the project's `agent.env` entries after spore's
+own `-e` flags (reserved `SPORE_*` and `WT_*` keys are dropped, as for
+workers), and with `[worker] isolate_network = true` the agent runs
+under `pasta`; a missing `pasta` refuses the spawn instead of running
+the pane unisolated. A pane that dies within ten minutes of its spawn
 waits out a backoff (1 minute, doubling to 30) before the next spawn.
 The backoff is kept per pane, as `<slug>/<role>` (for example
-`demo/engineer`; a loop step uses its session name), in
-`role-spawns.json` in the project state dir. A pane that stays
-healthy past ten minutes clears its record. The backoff applies
+`demo/engineer`; a loop step uses its session name), in `role-spawns.json` in the project state dir,
+separate from the generic fleet's `fleet-spawns.json`. A pane that
+stays healthy past ten minutes clears its record. The backoff applies
 to both the silent respawn of a missing session and the counted
-respawn of a dead agent; the `MaxRoleRespawns` cap is unchanged.
+respawn of a dead agent; the `MaxRoleRespawns` cap is unchanged. Role
+notices go to the coordinator inbox the watcher reads, resolved from
+the project root and the state dir settings.
+
+Role panes have no `SPORE_TASK_INBOX`; `spore worker token-monitor`
+meters them through `SPORE_ROLE` (any role a loop step names) with the
+worker bands and caps. Past a cap, the role agent is told to commit
+in-flight work to the task branch, write its step's output under
+`$SPORE_TASK_DIR` only if complete, and end its own session (named by
+`SPORE_ROLE_SESSION`). The soft warn fires once per session via a
+marker at `.spore/<slug>/state/token-monitor/<session_id>.soft`. If a token wrap or
+anything else kills a role session, the driver respawns it silently
+on the next tick.
 
 ## Loop files
 

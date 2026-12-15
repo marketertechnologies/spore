@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/versality/spore/internal/transcript"
 )
 
 func TestIsCoordinator(t *testing.T) {
@@ -403,7 +405,9 @@ func TestIsRolePane(t *testing.T) {
 		{"engineer", true},
 		{"reviewer", true},
 		{"", false},
-		{"qa", false},
+		// A configurable loop step may name any role; its pane is
+		// metered like the built-in two.
+		{"qa", true},
 	}
 	for _, tc := range cases {
 		if got := (Config{Role: tc.role}).IsRolePane(); got != tc.want {
@@ -592,5 +596,74 @@ func TestCheckMissingTranscript(t *testing.T) {
 	got := Check(cfg, HookPayload{})
 	if got.Level != "skip" {
 		t.Errorf("Level = %s, want skip", got.Level)
+	}
+}
+
+// A loop step with its own role gets generic wrap steps: its output
+// path comes from the loop file, not from a built-in role layout.
+func TestCheckRolePaneCustomRole(t *testing.T) {
+	cfg := Config{
+		Role:        "qa",
+		RoleSlug:    "feature-x",
+		RoleSession: "spore-role/demo/feature-x/qa",
+		Tier:        "max",
+	}
+	got := Check(cfg, HookPayload{SessionID: "s", TranscriptPath: writeTranscript(t, "290000")})
+	if got.Level != "wrap" || !got.ShouldFire {
+		t.Fatalf("Level = %s ShouldFire = %v, want wrap/true", got.Level, got.ShouldFire)
+	}
+	for _, want := range []string{
+		"ROLE TOKEN MONITOR (finish-unit)",
+		"role qa",
+		"wt/feature-x",
+		"$SPORE_TASK_DIR",
+		`tmux kill-session -t "spore-role/demo/feature-x/qa"`,
+	} {
+		if !strings.Contains(got.Message, want) {
+			t.Errorf("Message missing %q:\n%s", want, got.Message)
+		}
+	}
+	for _, bad := range []string{"tasks/feature-x.md", "responses/engineer-round-N.json", "reviews/"} {
+		if strings.Contains(got.Message, bad) {
+			t.Errorf("Message carries another role's wording %q:\n%s", bad, got.Message)
+		}
+	}
+}
+
+// Every pane of a loop task shares the task worktree, so the newest
+// transcript under the cwd may be a sibling pane's: a role pane with
+// no transcript of its own is skipped, never metered by a guess.
+func TestCheckRolePaneNeverFallsBackToNewestTranscript(t *testing.T) {
+	home := t.TempDir()
+	project := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SPORE_PROJECT_ROOT", project)
+	sibling := filepath.Join(home, ".claude", "projects", transcript.ClaudeProjectKey(project))
+	if err := os.MkdirAll(sibling, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	line := `{"role":"assistant","usage":{"input_tokens":290000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}`
+	if err := os.WriteFile(filepath.Join(sibling, "sibling.jsonl"), []byte(line+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Role: "engineer", RoleSlug: "feature-x", Tier: "max"}
+	got := Check(cfg, HookPayload{SessionID: "s", TranscriptPath: filepath.Join(t.TempDir(), "missing.jsonl")})
+	if got.Level != "skip" || got.ShouldFire {
+		t.Fatalf("Level = %s ShouldFire = %v, want skip/false", got.Level, got.ShouldFire)
+	}
+}
+
+// The kill names the pane's own role session when rolespawn exported
+// it, so a wrap typed into the wrong client cannot end another session.
+func TestCheckRolePaneKillsItsOwnRoleSession(t *testing.T) {
+	cfg := Config{
+		Role:        "engineer",
+		RoleSlug:    "eng-slug",
+		RoleSession: "spore-role/demo/eng-slug/engineer",
+		Tier:        "max",
+	}
+	got := Check(cfg, HookPayload{SessionID: "s", TranscriptPath: writeTranscript(t, "290000")})
+	if !strings.Contains(got.Message, `tmux kill-session -t "spore-role/demo/eng-slug/engineer"`) {
+		t.Errorf("Message does not kill the named role session:\n%s", got.Message)
 	}
 }

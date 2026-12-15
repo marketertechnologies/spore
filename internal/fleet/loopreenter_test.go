@@ -110,7 +110,7 @@ func TestFinishedLoopLeavesNoBackoff(t *testing.T) {
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "role-spawns.json"))
 	if err == nil && strings.Contains(string(b), f.slug+"/") {
-		t.Errorf("role-spawns.json still records %s panes after done:\n%s", f.slug, b)
+		t.Errorf("fleet-spawns.json still records %s panes after done:\n%s", f.slug, b)
 	}
 }
 

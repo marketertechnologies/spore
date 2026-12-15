@@ -11,8 +11,8 @@ import (
 	"github.com/versality/spore/internal/task"
 )
 
-// The loop driver cannot tell a role pane that crashed from one that
-// finished: it sees a step with no session either way. A pane found dead
+// Reconcile cannot tell a worker that crashed from one that finished: it
+// sees an active task with no session either way. A worker found dead
 // within quickDeathWindow of its last spawn counts as a failed spawn, and
 // each failure in a row doubles the wait before the next attempt.
 const (
@@ -36,6 +36,13 @@ type spawnBackoff struct {
 	recs map[string]*spawnRecord
 }
 
+func loadSpawnBackoff(projectRoot string) *spawnBackoff {
+	return loadBackoffFile(projectRoot, "fleet-spawns.json")
+}
+
+// loadRoleSpawnBackoff keeps role panes in their own file: Reconcile
+// prunes and saves fleet-spawns.json on every pass, which would drop
+// role keys it does not know.
 func loadRoleSpawnBackoff(projectRoot string) *spawnBackoff {
 	return loadBackoffFile(projectRoot, "role-spawns.json")
 }
@@ -102,6 +109,16 @@ func (b *spawnBackoff) failed(slug string, now time.Time) {
 	r := b.recs[slug]
 	r.Streak++
 	r.Counted = true
+}
+
+// prune forgets slug once its worker has outlived quickDeathWindow, and
+// drops records of slugs no longer active.
+func (b *spawnBackoff) prune(running, active map[string]bool, now time.Time) {
+	for slug, r := range b.recs {
+		if !active[slug] || (running[slug] && now.Sub(r.Last) >= quickDeathWindow) {
+			delete(b.recs, slug)
+		}
+	}
 }
 
 func (b *spawnBackoff) forget(key string) {

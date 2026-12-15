@@ -8,9 +8,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/versality/spore/internal/task/frontmatter"
 )
@@ -473,4 +475,51 @@ func listRounds(dir, prefix string) ([]int, error) {
 	}
 	sort.Ints(rounds)
 	return rounds, nil
+}
+
+// doneRecordRoot holds the trees Done moved out of .spore/<slug>/. A
+// slug never starts with ".", so it cannot collide with a task tree.
+const doneRecordRoot = ".done"
+
+const doneRecordStamp = "20060102T150405Z"
+
+// archiveRoleTaskDir moves .spore/<slug>/ to
+// .spore/.done/<slug>-<UTC stamp>/, so a later task reusing the slug
+// starts its loop fresh while the finished task's spec, rounds and
+// summary stay on disk as its record. A missing tree is not an error.
+func archiveRoleTaskDir(projectRoot, slug string, now time.Time) error {
+	src := RoleTaskDir(projectRoot, slug)
+	if _, err := os.Stat(src); os.IsNotExist(err) {
+		return nil
+	}
+	root := filepath.Join(projectRoot, RoleTaskRoot, doneRecordRoot)
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		return err
+	}
+	base := filepath.Join(root, slug+"-"+now.UTC().Format(doneRecordStamp))
+	dest := base
+	for n := 2; ; n++ {
+		if _, err := os.Lstat(dest); os.IsNotExist(err) {
+			break
+		}
+		dest = fmt.Sprintf("%s-%d", base, n)
+	}
+	return os.Rename(src, dest)
+}
+
+// DoneRoleTaskDirs lists the records Done kept for slug, oldest first.
+func DoneRoleTaskDirs(projectRoot, slug string) []string {
+	entries, err := os.ReadDir(filepath.Join(projectRoot, RoleTaskRoot, doneRecordRoot))
+	if err != nil {
+		return nil
+	}
+	re := regexp.MustCompile(`^` + regexp.QuoteMeta(slug) + `-\d{8}T\d{6}Z(-\d+)?$`)
+	var out []string
+	for _, e := range entries {
+		if e.IsDir() && re.MatchString(e.Name()) {
+			out = append(out, filepath.Join(projectRoot, RoleTaskRoot, doneRecordRoot, e.Name()))
+		}
+	}
+	sort.Strings(out)
+	return out
 }

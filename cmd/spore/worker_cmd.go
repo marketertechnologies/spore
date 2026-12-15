@@ -24,11 +24,10 @@ Subcommands:
                   $SPORE_WORKER_TOKEN_WRAP_MAX, $SPORE_WORKER_TOKEN_WRAP_SUB
                   and $SPORE_WORKER_TOKEN_FORCE, $SPORE_WORKER_TOKEN_FORCE_MAX,
                   $SPORE_WORKER_TOKEN_FORCE_SUB.
-                  Role-loop panes ($SPORE_ROLE engineer/reviewer) are
-                  metered with the same bands and caps but role wrap
-                  semantics: commit to the task branch, write the phase
-                  artifact if complete, self-kill; the role-loop driver
-                  respawns the pane.
+                  Loop role panes ($SPORE_ROLE set) are metered with the
+                  same bands and caps but role wrap semantics: commit to
+                  the task branch, write the step output if complete, end
+                  the role session; the loop driver respawns the pane.
                   Skips coordinator inboxes (handled by spore coordinator
                   token-monitor) and non-role sessions with no
                   $SPORE_TASK_INBOX.
@@ -69,6 +68,7 @@ func runWorkerTokenMonitor(_ []string) int {
 		Tier:             os.Getenv("SPORE_ACCOUNT_TIER"),
 		Role:             os.Getenv("SPORE_ROLE"),
 		ReviewerInstance: os.Getenv("SPORE_REVIEWER_INSTANCE"),
+		RoleSession:      os.Getenv("SPORE_ROLE_SESSION"),
 		RoleSlug:         os.Getenv("SPORE_TASK_SLUG"),
 		TaskDir:          os.Getenv("SPORE_TASK_DIR"),
 		WrapOverride:     envInt("SPORE_WORKER_TOKEN_WRAP"),

@@ -108,7 +108,10 @@ func TestRunWorkerTokenMonitorWrap(t *testing.T) {
 	clearRoleEnv(t)
 	t.Setenv("SPORE_TASK_INBOX", filepath.Join(dir, "workers", "wrapme", "inbox"))
 	t.Setenv("SPORE_COORDINATOR_STATE_DIR", filepath.Join(dir, "coord"))
-	t.Setenv("SPORE_ACCOUNT_TIER", "max")
+	t.Setenv("SPORE_PROJECT_ROOT", dir)
+	t.Setenv("CLAUDE_PROJECT_DIR", "")
+	t.Setenv("SPORE_COORDINATOR_HARD_CAP", "")
+	t.Setenv("SPORE_WORKER_TOKEN_WRAP", "")
 
 	payload := `{"session_id":"sid","transcript_path":"` + transcriptFile + `"}`
 	code, stderr := captureWorkerTokenMonitor(t, payload)
@@ -134,7 +137,10 @@ func TestRunWorkerTokenMonitorOk(t *testing.T) {
 	clearRoleEnv(t)
 	t.Setenv("SPORE_TASK_INBOX", filepath.Join(dir, "workers", "ok", "inbox"))
 	t.Setenv("SPORE_COORDINATOR_STATE_DIR", filepath.Join(dir, "coord"))
-	t.Setenv("SPORE_ACCOUNT_TIER", "max")
+	t.Setenv("SPORE_PROJECT_ROOT", dir)
+	t.Setenv("CLAUDE_PROJECT_DIR", "")
+	t.Setenv("SPORE_COORDINATOR_HARD_CAP", "")
+	t.Setenv("SPORE_WORKER_TOKEN_WRAP", "")
 
 	payload := `{"session_id":"sid","transcript_path":"` + transcriptFile + `"}`
 	code, stderr := captureWorkerTokenMonitor(t, payload)
@@ -149,5 +155,85 @@ func TestRunWorkerDispatch(t *testing.T) {
 	}
 	if code := runWorker([]string{"bogus"}); code != 2 {
 		t.Errorf("runWorker(bogus) = %d, want 2", code)
+	}
+}
+
+func setRolePaneEnv(t *testing.T, dir string) {
+	t.Helper()
+	t.Setenv("SPORE_TASK_INBOX", "")
+	t.Setenv("SPORE_ROLE", "engineer")
+	t.Setenv("SPORE_TASK_SLUG", "feature-x")
+	t.Setenv("SPORE_TASK_DIR", filepath.Join(dir, "roles", "feature-x"))
+	t.Setenv("SPORE_ROLE_SESSION", "spore-role/demo/feature-x/engineer")
+	t.Setenv("SPORE_COORDINATOR_STATE_DIR", filepath.Join(dir, "coord"))
+	t.Setenv("SPORE_PROJECT_ROOT", dir)
+	t.Setenv("CLAUDE_PROJECT_DIR", "")
+	t.Setenv("SPORE_COORDINATOR_HARD_CAP", "")
+	t.Setenv("SPORE_WORKER_TOKEN_WRAP", "1000")
+}
+
+func writeTokenTranscript(t *testing.T, dir, tokens string) string {
+	t.Helper()
+	p := filepath.Join(dir, "session.jsonl")
+	line := `{"role":"assistant","usage":{"input_tokens":` + tokens + `,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}`
+	if err := os.WriteFile(p, []byte(line+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestRunWorkerTokenMonitorRolePaneWrap(t *testing.T) {
+	dir := t.TempDir()
+	setRolePaneEnv(t, dir)
+	payload := `{"session_id":"sid","transcript_path":"` + writeTokenTranscript(t, dir, "500000") + `"}`
+	code, stderr := captureWorkerTokenMonitor(t, payload)
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2 (stderr=%q)", code, stderr)
+	}
+	if !strings.Contains(stderr, `tmux kill-session -t "spore-role/demo/feature-x/engineer"`) {
+		t.Errorf("stderr does not name the role session:\n%s", stderr)
+	}
+	for _, bad := range []string{"tasks/feature-x.md", "fleet reconciler"} {
+		if strings.Contains(stderr, bad) {
+			t.Errorf("stderr carries worker wording %q:\n%s", bad, stderr)
+		}
+	}
+}
+
+func TestRunWorkerTokenMonitorRolePaneUnderCap(t *testing.T) {
+	dir := t.TempDir()
+	setRolePaneEnv(t, dir)
+	payload := `{"session_id":"sid","transcript_path":"` + writeTokenTranscript(t, dir, "500") + `"}`
+	code, stderr := captureWorkerTokenMonitor(t, payload)
+	if code != 0 || stderr != "" {
+		t.Fatalf("exit = %d stderr = %q, want 0 and silent", code, stderr)
+	}
+}
+
+func TestWorkerTokenMonitorRolePaneE2E(t *testing.T) {
+	bin := sharedSporeBin(t)
+	dir := t.TempDir()
+	env := append(e2eEnv(t),
+		"SPORE_ROLE=engineer",
+		"SPORE_TASK_SLUG=feature-x",
+		"SPORE_TASK_DIR="+filepath.Join(dir, "roles", "feature-x"),
+		"SPORE_ROLE_SESSION=spore-role/demo/feature-x/engineer",
+		"SPORE_PROJECT_ROOT="+dir,
+		"SPORE_WORKER_TOKEN_WRAP=1000",
+	)
+	payload := `{"session_id":"sid","transcript_path":"` + writeTokenTranscript(t, dir, "500000") + `"}`
+	res := runCLI(t, bin, dir, env, payload, "worker", "token-monitor")
+	if res.code != 2 {
+		t.Fatalf("exit = %d, want 2 (stderr=%q)", res.code, res.stderr)
+	}
+	for _, want := range []string{"ROLE TOKEN MONITOR", `tmux kill-session -t "spore-role/demo/feature-x/engineer"`} {
+		if !strings.Contains(res.stderr, want) {
+			t.Errorf("stderr missing %q:\n%s", want, res.stderr)
+		}
+	}
+	for _, bad := range []string{"tasks/feature-x.md", "fleet reconciler"} {
+		if strings.Contains(res.stderr, bad) {
+			t.Errorf("stderr carries worker wording %q:\n%s", bad, res.stderr)
+		}
 	}
 }

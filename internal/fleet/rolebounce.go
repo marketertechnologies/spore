@@ -61,7 +61,10 @@ func bounceRoleFile(projectRoot, slug string, f task.RoleFile, reason string) er
 		return err
 	}
 	sum := sha256.Sum256(body)
-	dest, prior := task.QuarantinePath(f.Path)
+	dest, prior, err := task.QuarantinePath(f.Path)
+	if err != nil {
+		return err
+	}
 	key := fmt.Sprintf("%s-%d-%s", strings.ReplaceAll(f.Rel, "/", "_"), prior, hex.EncodeToString(sum[:6]))
 
 	spec := EngineerSpec(projectRoot, slug)

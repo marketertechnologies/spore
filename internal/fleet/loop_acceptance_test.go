@@ -681,7 +681,7 @@ func TestAcceptanceS8InvalidLoopRefusesAndSpawnsNothing(t *testing.T) {
 }
 
 // spawnRecordKeys returns the keys of every spawn-record file in the
-// project's state dir (role-spawns.json today).
+// project's state dir (fleet-spawns.json today).
 func spawnRecordKeys(t *testing.T, root string) []string {
 	t.Helper()
 	dir, err := task.StateDirForProject(root)
