@@ -196,6 +196,10 @@ var ghFlags = map[string]bool{
 // spore names its own.
 const artifactName = `[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?`
 
+// artifactUploads is the sub-route of the media upload grant, so it is
+// not a publishable name.
+const artifactUploads = "attachment-uploads"
+
 // artifactPutFlags are the only flags a publish may carry.
 var artifactPutFlags = map[string]bool{"--method": true, "-X": true, "--input": true, "--hostname": true}
 
@@ -231,8 +235,8 @@ func checkGHArgs(args []string, stdin, repo string) error {
 		prefix := `^repos/` + regexp.QuoteMeta(ownerRepo)
 		commit = regexp.MustCompile(prefix + `/commits/[0-9a-f]{7,40}(/(check-runs|check-suites|status|statuses))?$`).MatchString(ep)
 		artifactWrite = regexp.MustCompile(prefix+`/pulls/[0-9]+/artifacts/`+artifactName+`$`).MatchString(ep) &&
-			!allDigits(ep[strings.LastIndex(ep, "/")+1:])
-		artifactRead = regexp.MustCompile(prefix + `/pulls/[0-9]+/artifacts/[0-9]+$`).MatchString(ep)
+			!allDigits(ep[strings.LastIndex(ep, "/")+1:]) && !strings.HasSuffix(ep, "/artifacts/"+artifactUploads)
+		artifactRead = regexp.MustCompile(prefix + `/pulls/[0-9]+/artifacts(/[0-9]+)?$`).MatchString(ep)
 		if ep != "graphql" && !commit && !artifactWrite && !artifactRead && !regexp.MustCompile(prefix+`/(pulls|issues)/[0-9]+(/[a-z_]+)?$`).MatchString(ep) {
 			return fmt.Errorf("api %s is not allowed", ep)
 		}
@@ -295,7 +299,7 @@ func checkGHArgs(args []string, stdin, repo string) error {
 			method = strings.ToUpper(val)
 			switch {
 			case method == "GET":
-			case method == "PUT" && artifactWrite:
+			case val == "PUT" && artifactWrite:
 			case method == "POST" && !commit && !artifactRead && !artifactWrite:
 			default:
 				return fmt.Errorf("--method %s is not allowed", val)

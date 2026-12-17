@@ -342,6 +342,10 @@ func TestCheckGHArgs(t *testing.T) {
 		{"api", "repos/acme/alpha/pulls/7/artifacts/attachment-uploads", "--method", "POST", "--input", "-"},
 		{"api", "repositories/123/pulls/7/artifacts/attachment-uploads", "--method", "POST", "--input", "-"},
 		{"api", "repos/acme/alpha/pulls/7/artifacts/3/versions"},
+		{"api", "repos/acme/alpha/pulls/7/artifacts", "--method", "POST", "--input", "-"},
+		{"api", "repos/acme/alpha/pulls/7/artifacts", "-f", "body=x"},
+		{"api", "repos/acme/alpha/pulls/7/artifacts", "--method", "PUT", "--input", "-"},
+		{"api", "repos/acme/alpha/pulls/7/artifacts", "--method", "DELETE"},
 	}
 	for _, a := range bad {
 		if err := checkGHArgs(a, "", repo); err == nil {
@@ -364,7 +368,6 @@ func TestCheckGHArgsArtifactPublish(t *testing.T) {
 		put(ep(strings.Repeat("a", 64))),
 		{"api", ep("before-after"), "-X", "PUT", "--input", "-"},
 		{"api", ep("before-after"), "--method=PUT", "--input=-"},
-		{"api", ep("before-after"), "--input", "-", "-X", "put"},
 		{"api", ep("before-after"), "--method", "GET", "--method", "PUT", "--input", "-"},
 	}
 	for _, a := range ok {
@@ -396,6 +399,9 @@ func TestCheckGHArgsArtifactPublish(t *testing.T) {
 		"non-numeric pull":      put("repos/acme/alpha/pulls/x/artifacts/before"),
 		"input file":            {"api", ep("before"), "--method", "PUT", "--input", "/var/lib/spore-secrets/alpha/key.pem"},
 		"input file relative":   {"api", ep("before"), "--method", "PUT", "--input", "report.json"},
+		"lower case verb":       {"api", ep("before"), "-X", "put", "--input", "-"},
+		"mixed case verb":       {"api", ep("before"), "--method", "Put", "--input", "-"},
+		"upload grant name":     put(ep("attachment-uploads")),
 		"no input":              {"api", ep("before"), "--method", "PUT"},
 		"no method":             {"api", ep("before"), "--input", "-"},
 		"get":                   {"api", ep("before")},
