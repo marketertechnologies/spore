@@ -191,20 +191,40 @@ var ghFlags = map[string]bool{
 	"--required": false,
 }
 
+// artifactName is the slug a publish may use. The API takes more
+// (spaces, Unicode), and the extension derives names from file names;
+// spore names its own.
+const artifactName = `[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?`
+
+// artifactUploads is the sub-route of the media upload grant, so it is
+// not a publishable name.
+const artifactUploads = "attachment-uploads"
+
+// artifactPutFlags are the only flags a publish may carry.
+var artifactPutFlags = map[string]bool{"--method": true, "-X": true, "--input": true, "--hostname": true}
+
+// allDigits tells a name from an artifact number: the API reads an
+// all-digit identifier as a number, which selects any artifact.
+func allDigits(s string) bool {
+	return s != "" && strings.Trim(s, "0123456789") == ""
+}
+
 var ghPRVerbs = map[string]bool{"list": true, "view": true, "ready": true, "edit": true, "create": true, "comment": true, "checks": true}
 
 // checkGHArgs allows the shapes the role-loop mirror sends: `gh pr
 // list|view|ready|edit|create|comment`, plus `gh pr checks` and
 // `gh api` GETs of a commit's CI status for coordinators, `gh api` on
-// the repo's own pulls or issues, and `gh api graphql` with one of
-// graphqlQueries. stdin is what gh reads for `--input -`.
+// the repo's own pulls or issues, a GET of one pull request artifact
+// by number, a PUT that publishes one by slug name (`--input -` only,
+// no fields), and `gh api graphql` with one of graphqlQueries. stdin
+// is what gh reads for `--input -`.
 func checkGHArgs(args []string, stdin, repo string) error {
 	if len(args) < 2 {
 		return fmt.Errorf("needs a subcommand")
 	}
 	host, ownerRepo, _ := strings.Cut(repo, "/")
 	// CI status of a commit: read-only, so no body and no method but GET.
-	commit := false
+	commit, artifactWrite, artifactRead := false, false, false
 	switch args[0] {
 	case "pr":
 		if !ghPRVerbs[args[1]] {
@@ -214,7 +234,10 @@ func checkGHArgs(args []string, stdin, repo string) error {
 		ep := args[1]
 		prefix := `^repos/` + regexp.QuoteMeta(ownerRepo)
 		commit = regexp.MustCompile(prefix + `/commits/[0-9a-f]{7,40}(/(check-runs|check-suites|status|statuses))?$`).MatchString(ep)
-		if ep != "graphql" && !commit && !regexp.MustCompile(prefix+`/(pulls|issues)/[0-9]+(/[a-z_]+)?$`).MatchString(ep) {
+		artifactWrite = regexp.MustCompile(prefix+`/pulls/[0-9]+/artifacts/`+artifactName+`$`).MatchString(ep) &&
+			!allDigits(ep[strings.LastIndex(ep, "/")+1:]) && !strings.HasSuffix(ep, "/artifacts/"+artifactUploads)
+		artifactRead = regexp.MustCompile(prefix + `/pulls/[0-9]+/artifacts(/[0-9]+)?$`).MatchString(ep)
+		if ep != "graphql" && !commit && !artifactWrite && !artifactRead && !regexp.MustCompile(prefix+`/(pulls|issues)/[0-9]+(/[a-z_]+)?$`).MatchString(ep) {
 			return fmt.Errorf("api %s is not allowed", ep)
 		}
 	default:
@@ -222,7 +245,7 @@ func checkGHArgs(args []string, stdin, repo string) error {
 	}
 	graphql := args[0] == "api" && args[1] == "graphql"
 	fields, input := map[string]string{}, false
-	draft := false
+	draft, method, nfields := false, "", 0
 	for i := 2; i < len(args); i++ {
 		a := args[i]
 		if !strings.HasPrefix(a, "-") {
@@ -232,6 +255,9 @@ func checkGHArgs(args []string, stdin, repo string) error {
 		takes, ok := ghFlags[name]
 		if !ok {
 			return fmt.Errorf("flag %s is not allowed", name)
+		}
+		if artifactWrite && !artifactPutFlags[name] {
+			return fmt.Errorf("artifact publish takes only --method PUT and --input -: %s is not allowed", name)
 		}
 		if takes && !inline {
 			if i+1 >= len(args) {
@@ -249,6 +275,7 @@ func checkGHArgs(args []string, stdin, repo string) error {
 			}
 			input = input || name == "--input"
 		case "-F", "--field":
+			nfields++
 			// Under pr, -F is --body-file.
 			if args[0] == "pr" && val != "-" {
 				return fmt.Errorf("pr -F must be - (stdin)")
@@ -260,6 +287,7 @@ func checkGHArgs(args []string, stdin, repo string) error {
 				return err
 			}
 		case "-f", "--raw-field":
+			nfields++
 			if err := addField(fields, graphql, val); err != nil {
 				return err
 			}
@@ -268,7 +296,12 @@ func checkGHArgs(args []string, stdin, repo string) error {
 				return fmt.Errorf("--hostname %s is not the project's host", val)
 			}
 		case "--method", "-X":
-			if m := strings.ToUpper(val); m != "GET" && (m != "POST" || commit) {
+			method = strings.ToUpper(val)
+			switch {
+			case method == "GET":
+			case val == "PUT" && artifactWrite:
+			case method == "POST" && !commit && !artifactRead && !artifactWrite:
+			default:
 				return fmt.Errorf("--method %s is not allowed", val)
 			}
 		}
@@ -278,6 +311,13 @@ func checkGHArgs(args []string, stdin, repo string) error {
 	}
 	if args[0] == "pr" && args[1] == "create" && !draft {
 		return fmt.Errorf("pr create must be --draft")
+	}
+	// gh defaults to POST once a field or --input is present.
+	if artifactWrite && (method != "PUT" || !input) {
+		return fmt.Errorf("artifact publish needs --method PUT and --input -")
+	}
+	if artifactRead && (input || (nfields > 0 && method != "GET")) {
+		return fmt.Errorf("an artifact read is a GET with no body")
 	}
 	if !graphql {
 		return nil

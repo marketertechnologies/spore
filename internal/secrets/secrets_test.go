@@ -292,6 +292,9 @@ func TestCheckGHArgs(t *testing.T) {
 		{"api", "repos/acme/alpha/commits/9cc70240d3c90179350720a9e322f60d70bf60a8/check-runs"},
 		{"api", "repos/acme/alpha/commits/9cc7024/status", "--method", "GET"},
 		{"api", "repos/acme/alpha/commits/9cc7024"},
+		{"api", "repos/acme/alpha/pulls/7/artifacts", "--hostname", "github.com", "--paginate"},
+		{"api", "repos/acme/alpha/pulls/7/artifacts/3"},
+		{"api", "repos/acme/alpha/pulls/7/artifacts/3", "--method", "GET", "-f", "page=2", "-f", "per_page=100"},
 	}
 	for _, a := range ok {
 		if err := checkGHArgs(a, "", repo); err != nil {
@@ -330,10 +333,97 @@ func TestCheckGHArgs(t *testing.T) {
 		{"pr", "create", "--draft", "--recover", "/etc/shadow"},
 		{"api", "repos/acme/alpha/pulls/7", "-H", "Accept: x"},
 		{"pr", "view", "7", "--", "--jq", "env"},
+		{"api", "repos/acme/alpha/pulls/7/artifacts/3", "--method", "POST"},
+		{"api", "repos/acme/alpha/pulls/7/artifacts/3", "-f", "page=2"},
+		{"api", "repos/acme/alpha/pulls/7/artifacts/3", "--input", "-"},
+		{"api", "repos/acme/alpha/pulls/7/artifacts/3", "--method", "PUT", "--input", "-"},
+		{"api", "repos/acme/alpha/pulls/7/artifacts/3", "--method", "PATCH", "--input", "-"},
+		{"api", "repos/acme/alpha/pulls/7/artifacts/3", "--method", "DELETE"},
+		{"api", "repos/acme/alpha/pulls/7/artifacts/attachment-uploads", "--method", "POST", "--input", "-"},
+		{"api", "repositories/123/pulls/7/artifacts/attachment-uploads", "--method", "POST", "--input", "-"},
+		{"api", "repos/acme/alpha/pulls/7/artifacts/3/versions"},
+		{"api", "repos/acme/alpha/pulls/7/artifacts", "--method", "POST", "--input", "-"},
+		{"api", "repos/acme/alpha/pulls/7/artifacts", "-f", "body=x"},
+		{"api", "repos/acme/alpha/pulls/7/artifacts", "--method", "PUT", "--input", "-"},
+		{"api", "repos/acme/alpha/pulls/7/artifacts", "--method", "DELETE"},
 	}
 	for _, a := range bad {
 		if err := checkGHArgs(a, "", repo); err == nil {
 			t.Errorf("%q accepted", a)
+		}
+	}
+}
+
+func TestCheckGHArgsArtifactPublish(t *testing.T) {
+	repo := "github.com/acme/alpha"
+	ep := func(name string) string { return "repos/acme/alpha/pulls/7/artifacts/" + name }
+	put := func(endpoint string, extra ...string) []string {
+		return append([]string{"api", endpoint, "--hostname", "github.com", "--method", "PUT", "--input", "-"}, extra...)
+	}
+	ok := [][]string{
+		put(ep("before-after")),
+		put(ep("a")),
+		put(ep("report2")),
+		put(ep("1a")),
+		put(ep(strings.Repeat("a", 64))),
+		{"api", ep("before-after"), "-X", "PUT", "--input", "-"},
+		{"api", ep("before-after"), "--method=PUT", "--input=-"},
+		{"api", ep("before-after"), "--method", "GET", "--method", "PUT", "--input", "-"},
+	}
+	for _, a := range ok {
+		if err := checkGHArgs(a, `{"type":"embedded_html","body":"<p>x</p>"}`, repo); err != nil {
+			t.Errorf("%q: %v", a, err)
+		}
+	}
+	bad := map[string][]string{
+		"other repo":            put("repos/acme/other/pulls/7/artifacts/before-after"),
+		"foreign owner":         put("repos/evil/alpha/pulls/7/artifacts/before-after"),
+		"repository id form":    put("repositories/123/pulls/7/artifacts/before-after"),
+		"pull request path":     put("repos/acme/alpha/pulls/7"),
+		"issue comments":        put("repos/acme/alpha/issues/7/comments"),
+		"contents":              put("repos/acme/alpha/contents/before-after"),
+		"list path":             put("repos/acme/alpha/pulls/7/artifacts"),
+		"empty name":            put(ep("")),
+		"upper case":            put(ep("Before")),
+		"space":                 put(ep("before after")),
+		"underscore":            put(ep("before_after")),
+		"period":                put(ep("before.after")),
+		"leading hyphen":        put(ep("-before")),
+		"trailing hyphen":       put(ep("before-")),
+		"too long":              put(ep(strings.Repeat("a", 65))),
+		"all digits":            put(ep("7")),
+		"sub path":              put(ep("before/after")),
+		"parent path":           put(ep("..")),
+		"query string":          put(ep("before?x=1")),
+		"encoded slash":         put(ep("before%2Fafter")),
+		"non-numeric pull":      put("repos/acme/alpha/pulls/x/artifacts/before"),
+		"input file":            {"api", ep("before"), "--method", "PUT", "--input", "/var/lib/spore-secrets/alpha/key.pem"},
+		"input file relative":   {"api", ep("before"), "--method", "PUT", "--input", "report.json"},
+		"lower case verb":       {"api", ep("before"), "-X", "put", "--input", "-"},
+		"mixed case verb":       {"api", ep("before"), "--method", "Put", "--input", "-"},
+		"upload grant name":     put(ep("attachment-uploads")),
+		"no input":              {"api", ep("before"), "--method", "PUT"},
+		"no method":             {"api", ep("before"), "--input", "-"},
+		"get":                   {"api", ep("before")},
+		"post":                  {"api", ep("before"), "--method", "POST", "--input", "-"},
+		"patch":                 {"api", ep("before"), "--method", "PATCH", "--input", "-"},
+		"delete":                {"api", ep("before"), "--method", "DELETE"},
+		"put then get":          {"api", ep("before"), "--method", "PUT", "--input", "-", "--method", "GET"},
+		"raw field":             put(ep("before"), "-f", "body=x"),
+		"typed field":           put(ep("before"), "-F", "body=x"),
+		"field file":            put(ep("before"), "-F", "body=@/etc/shadow"),
+		"long field":            put(ep("before"), "--field", "body=x"),
+		"paginate":              put(ep("before"), "--paginate"),
+		"header":                put(ep("before"), "-H", "Accept: x"),
+		"jq":                    put(ep("before"), "--jq", "env"),
+		"foreign host":          {"api", ep("before"), "--hostname", "evil.example", "--method", "PUT", "--input", "-"},
+		"graphql":               {"api", "graphql", "--method", "PUT", "--input", "-"},
+		"pr verb":               {"pr", "merge", "7", "--method", "PUT"},
+		"other method on pulls": {"api", "repos/acme/alpha/pulls/7", "--method", "PUT", "--input", "-"},
+	}
+	for name, a := range bad {
+		if err := checkGHArgs(a, `{"type":"generic","body":"x"}`, repo); err == nil {
+			t.Errorf("%s: %q accepted", name, a)
 		}
 	}
 }

@@ -61,8 +61,11 @@ On a host running the secrets broker, pr, api and push go through it
 and its allowlist applies: pr list|view|ready|edit|create --draft|
 comment|checks, api on the repo's own pulls and issues, a GET of a
 commit's CI status (commits/<sha>[/check-runs|check-suites|status|
-statuses]) or the GraphQL queries spore itself sends (no mutations, no
-other repos), and pushes of branches matching the project's
+statuses]), a GET of a pull request's artifacts (pulls/<n>/artifacts
+[/<number>]), a publish with api -X PUT pulls/<n>/artifacts/<slug>
+--input - (slug: lowercase letters, digits, hyphens; no other flags)
+or the GraphQL queries spore itself sends (no mutations, no other
+repos), and pushes of branches matching the project's
 push_branch (default ^wt/...). token and exec refuse there: the App
 key is not readable. On a host with /etc/spore/secrets-broker.json no
 subcommand reads the App key, even when the socket is unreachable
