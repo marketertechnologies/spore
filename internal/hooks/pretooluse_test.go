@@ -54,6 +54,7 @@ func TestPreToolUse_DefaultForbidden(t *testing.T) {
 		{"gh-pr-ready", "spore gh pr ready 12", false, ""},
 		{"gh-api", "spore gh api repos/o/r/pulls/12/comments", false, ""},
 		{"gh-push", "spore gh push wt/x", false, ""},
+		{"gh-fetch", "spore gh fetch development main", false, ""},
 		{"gh-push-lease", "spore gh push wt/x --force-with-lease=0123abc", false, ""},
 		{"gh-token-bare", "spore gh token", true, "spore gh pr|api|push"},
 		{"gh-push-in-prose", "echo 'use `spore gh push` / `spore gh pr`' >> notes.md", false, ""},

@@ -93,7 +93,7 @@ func deny(reason string) Response {
 var sporeGH = regexp.MustCompile(`\bspore[[:space:]]+gh\b([^;|&\n]*)`)
 
 // ghOutsideSandbox vets `spore gh`, which the sandbox excludes so it
-// can read the GitHub App key: an agent may run `spore gh pr|api|push`,
+// can read the GitHub App key: an agent may run `spore gh pr|api|push|fetch`,
 // `spore gh exec` around git or gh, and read-only `spore gh config`.
 // Anything else behind it would run unsandboxed (exec of another
 // program), print the token, or repoint the key (config --set).
@@ -124,7 +124,7 @@ func ghOutsideSandbox(cmd string) string {
 			if strings.Contains(m[1], "--set") {
 				return "spore gh config --set changes the GitHub App setup: ask the operator to run it"
 			}
-		case "pr", "api", "push", "", "help", "-h", "--help":
+		case "pr", "api", "push", "fetch", "", "help", "-h", "--help":
 		default:
 			return "spore gh " + sub + " runs outside the Claude Code sandbox: use spore gh pr|api|push instead of handling the token"
 		}

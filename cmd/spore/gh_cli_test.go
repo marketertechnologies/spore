@@ -638,3 +638,52 @@ func TestGHNoRedactionEventWhenGHNeverRuns(t *testing.T) {
 		t.Fatalf("redaction events = %+v", evs)
 	}
 }
+
+func TestGHFetchWithoutBrokerFetchesAsApp(t *testing.T) {
+	root := ghTestProject(t)
+	gitOut(t, root, "init", "-q", "-b", "main")
+	gitOut(t, root, "remote", "add", "origin", "https://github.com/acme/proj.git")
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(t.TempDir(), "fetch.log")
+	fakeBin(t, "git", `for a; do if [ "$a" = fetch ]; then echo "$* token=$GH_TOKEN" >> `+log+`; exit 0; fi; done
+exec `+realGit+` "$@"
+`)
+	if code := runGH([]string{"fetch", "development", "main"}); code != 0 {
+		t.Fatalf("fetch exit %d", code)
+	}
+	b, _ := os.ReadFile(log)
+	want := "-C " + root + " fetch --no-tags origin +refs/heads/development:refs/remotes/origin/development +refs/heads/main:refs/remotes/origin/main token=ghs_cli\n"
+	if string(b) != want {
+		t.Fatalf("fetches:\n%s\nwant:\n%s", b, want)
+	}
+}
+
+func TestGHFetchRefusesBadBranch(t *testing.T) {
+	ghTestProject(t)
+	for _, args := range [][]string{
+		{"fetch"},
+		{"fetch", "+main"},
+		{"fetch", "--all"},
+		{"fetch", "main:main"},
+		{"fetch", "a..b"},
+	} {
+		if code := runGH(args); code != 2 {
+			t.Errorf("%q: exit %d, want 2", args, code)
+		}
+	}
+}
+
+func TestGHFetchRefusesOtherProjectRepo(t *testing.T) {
+	root := ghTestProject(t)
+	startTestBroker(t, root)
+	other := filepath.Join(t.TempDir(), "other")
+	gitOut(t, t.TempDir(), "init", "-q", "-b", "main", other)
+	t.Chdir(other)
+	code, _, errOut := captureFn(t, func() int { return runGH([]string{"fetch", "main"}) })
+	if code != 1 || !strings.Contains(errOut, "is not the project") {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+}

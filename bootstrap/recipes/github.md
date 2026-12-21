@@ -80,6 +80,7 @@ own key.
 ### Use
 
 ```
+spore gh fetch <base>
 spore gh push <feature-branch>
 spore gh pr create --draft --base <base> --head <feature-branch> --title "..." --body-file body.md
 spore gh pr view <number>
