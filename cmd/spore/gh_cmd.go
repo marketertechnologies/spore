@@ -27,6 +27,7 @@ Usage:
   spore gh pr <verb> [args...]
   spore gh api <path> [args...]
   spore gh push <branch> [--force-with-lease=<sha>]
+  spore gh fetch <branch> [<branch>...]
   spore gh config [--set key=value ...]
   spore gh token
   spore gh exec -- <cmd> [args...]
@@ -43,6 +44,9 @@ Subcommands:
            origin as the app and set its upstream. A rewritten branch
            needs --force-with-lease=<sha>, the commit origin's branch
            is at; there is no bare force.
+  fetch    Update origin/<branch> in the cwd repo (worktrees too) from
+           origin as the app, e.g. spore gh fetch development before a
+           rebase. Tags and other branches are not fetched.
   config   Print the host-side github.toml
            ($XDG_STATE_HOME/spore/<project>/github.toml, 0600). --set
            writes a key (repeatable); an empty value deletes it. Keys:
@@ -57,7 +61,7 @@ Subcommands:
            injected, so gh and git push over https act as the app.
            Refuses when the cwd repo's origin is not https.
 
-On a host running the secrets broker, pr, api and push go through it
+On a host running the secrets broker, pr, api, push and fetch go through it
 and its allowlist applies: pr list|view|ready|edit|create --draft|
 comment|checks, api on the repo's own pulls and issues, a GET of a
 commit's CI status (commits/<sha>[/check-runs|check-suites|status|
@@ -95,6 +99,8 @@ func runGH(args []string) int {
 		code, err = runGHPassthrough(args[0], args[1:])
 	case "push":
 		code, err = runGHPush(args[1:])
+	case "fetch":
+		code, err = runGHFetch(args[1:])
 	default:
 		fmt.Fprintf(os.Stderr, "spore gh: unknown subcommand %q\n\n%s", args[0], ghUsage)
 		return 2
@@ -531,6 +537,51 @@ func runGHPush(args []string) (int, error) {
 		_ = exec.Command("git", "-C", dir, "branch", "--set-upstream-to=origin/"+branch, branch).Run()
 	}
 	fmt.Printf("pushed %s to %s\n", sha[:12], branch)
+	return 0, nil
+}
+
+const ghFetchUsage = "usage: spore gh fetch <branch> [<branch>...]"
+
+func runGHFetch(args []string) (int, error) {
+	if len(args) == 0 {
+		return 2, errors.New(ghFetchUsage)
+	}
+	for _, b := range args {
+		if strings.HasPrefix(b, "-") || strings.HasPrefix(b, "+") || strings.Contains(b, ":") ||
+			exec.Command("git", "check-ref-format", "--branch", b).Run() != nil {
+			return 2, fmt.Errorf("bad branch %q: name a branch on origin; %s", b, ghFetchUsage)
+		}
+	}
+	out, err := exec.Command("git", "rev-parse", "--show-toplevel").Output()
+	if err != nil {
+		return 0, fmt.Errorf("not inside a git repo")
+	}
+	dir := strings.TrimSpace(string(out))
+	if !secrets.Available() {
+		gitArgs := []string{"git", "-C", dir, "fetch", "--no-tags", "origin"}
+		for _, b := range args {
+			gitArgs = append(gitArgs, "+refs/heads/"+b+":refs/remotes/origin/"+b)
+		}
+		return runGHExec(gitArgs)
+	}
+	root, err := ghProjectRoot()
+	if err != nil {
+		return 0, err
+	}
+	if dirRoot, err := task.MainRepoRoot(dir); err != nil || !sameDir(dirRoot, root) {
+		return 0, fmt.Errorf("the cwd repo %s is not the project %s ($SPORE_PROJECT_ROOT): the broker fetches that project's repo", dir, root)
+	}
+	name, err := task.ProjectName(root)
+	if err != nil {
+		return 0, err
+	}
+	for _, b := range args {
+		if err := secrets.Fetch(name, dir, b, ghBrokerTimeout); err != nil {
+			return 0, fmt.Errorf("fetch %s: %w", b, err)
+		}
+		sha, _ := exec.Command("git", "-C", dir, "rev-parse", "--short=12", "refs/remotes/origin/"+b).Output()
+		fmt.Printf("origin/%s at %s\n", b, strings.TrimSpace(string(sha)))
+	}
 	return 0, nil
 }
 
