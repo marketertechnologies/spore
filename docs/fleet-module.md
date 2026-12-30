@@ -223,6 +223,14 @@ stock NixOS tmux module does not reset scrollback to 2000.
 
 The full option reference lives in `nixosModules/spore-fleet.nix`.
 
+## Operator login
+
+`spore-attach` is the operator user's login shell. With one coordinator session on the host it attaches to it; with none it opens the `spore/pilot/default` shell and says how to start the fleet. With several (one per project):
+
+- a login on a TTY lists them numbered and attaches to the one picked. An empty answer, end of input or three answers that match no number open the pilot shell, so the login does not close;
+- without a TTY it prints the sessions and the attach command for each, and exits 1;
+- `spore-attach coord <project>` attaches to `spore/<project>/coordinator` without asking. The match is exact; an unknown project gets the list.
+
 ## Reconcile pass resilience
 
 One bad task, one crashing agent or one hung call must not stop the fleet. Each pass:
