@@ -36,8 +36,10 @@ in
   #
   # Two landing modes, picked by the per-key authorized_keys command:
   # - bare key (no command=): primary-operator path. Attaches to the
-  #   singleton coordinator session; falls back to a default pilot
-  #   session if the coordinator is down (so SSH never bounces).
+  #   only coordinator session, or offers a numbered pick when there
+  #   are several (`spore-attach coord <project>` skips it); falls
+  #   back to a default pilot session when none is up (so SSH never
+  #   bounces). See docs/fleet-module.md, "Operator login".
   # - command="/usr/local/bin/spore-attach pilot <name>": gives that
   #   key its own private session at spore/pilot/<name>. Use this for
   #   secondary pilots so they neither share a pane with the

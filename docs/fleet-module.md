@@ -223,6 +223,20 @@ stock NixOS tmux module does not reset scrollback to 2000.
 
 The full option reference lives in `nixosModules/spore-fleet.nix`.
 
+## Operator login
+
+`spore-attach` is the operator user's login shell. With one coordinator session on the host it attaches to it; with none it opens the `spore/pilot/default` shell and says how to start the fleet. With several (one per project):
+
+- a login on a TTY lists them numbered and attaches to the one picked. An empty answer, end of input or three answers that match no number open the pilot shell, so the login does not close;
+- without a TTY it prints the sessions and the attach command for each, and exits 1;
+- `spore-attach coord <project>` attaches to `spore/<project>/coordinator` without asking. The match is exact; an unknown project gets the list.
+
+## Coordinator role
+
+The coordinator's project role is `SPORE_COORDINATOR_ROLE_FILE`, else `[coordinator] brief` in `spore.toml`, else `<project>/bootstrap/coordinator/role.md`. A project with no `role.md` gets the role bundled in the spore binary. A role file that is configured but missing, or that exists but is unreadable or empty, is reported on stderr and not replaced; the coordinator starts without it.
+
+`spore-coordinator-launch` puts the shared host role (`~/.config/spore/coordinator-role.md`) in front of whichever project role it loads, and reads the bundled one with `spore coordinator role-brief`. A missing or older `spore` only costs the bundled role. A bare `claude` or `codex` coordinator (no launcher) gets the same fallback from spore itself, without the shared role.
+
 ## Reconcile pass resilience
 
 One bad task, one crashing agent or one hung call must not stop the fleet. Each pass:

@@ -40,9 +40,10 @@ type Config struct {
 	StateDir   string
 	LedgerFile string
 	Inbox      string
-	// Respawn is the shell command the respawned pane runs: the same
-	// launch command the coordinator was spawned with.
-	Respawn string
+	// Respawn builds the shell command the respawned pane runs: the
+	// same launch command the coordinator was spawned with. Called
+	// only when a cap fires.
+	Respawn func() string
 }
 
 // RespawnCommand is the tmux command surfaced to the coordinator agent
@@ -52,7 +53,7 @@ type Config struct {
 // the current session, so an external_session_pattern coordinator
 // (running under a non-spore session name) respawns itself in place.
 func (c Config) RespawnCommand() string {
-	return `tmux respawn-pane -k -t "$(tmux display-message -p '#S'):0" ` + shellSingleQuote(c.Respawn)
+	return `tmux respawn-pane -k -t "$(tmux display-message -p '#S'):0" ` + shellSingleQuote(c.Respawn())
 }
 
 func shellSingleQuote(s string) string {
@@ -90,8 +91,8 @@ func (c Config) Defaults() Config {
 	if c.LedgerFile == "" {
 		c.LedgerFile = filepath.Join(c.StateDir, "token-monitor.jsonl")
 	}
-	if c.Respawn == "" {
-		c.Respawn = defaultRespawn
+	if c.Respawn == nil {
+		c.Respawn = func() string { return defaultRespawn }
 	}
 	return c
 }

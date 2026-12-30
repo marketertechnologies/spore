@@ -59,7 +59,10 @@ After it exits:
 ssh -t -i ~/.ssh/id_ed25519 spore@203.0.113.7
 ```
 
-The attach shell joins the singleton coordinator tmux session. If the
+The attach shell joins the coordinator tmux session. Once the host
+runs several (one per project), it offers a numbered pick instead, and
+`ssh -t spore@203.0.113.7 spore-attach coord <project>` attaches to one
+directly (see [Operator login](fleet-module.md#operator-login)). If the
 selected agent has not been logged in yet, the pane stays open at that
 agent's login chooser. The selected provider, model, and effort are
 recorded in `/etc/spore/coordinator.env`; log in to the agent in that

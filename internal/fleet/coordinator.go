@@ -86,11 +86,10 @@ func CoordinatorRolePath(projectRoot string) string {
 // SPORE_TASK_SLUG=coordinator and SPORE_COORDINATOR_ROLE=<path> in the
 // session env. The session's command is a small shell snippet that
 // passes the role file's contents as the agent's first positional
-// arg when the file is readable and non-empty (so a default
+// arg when the file is readable and not blank (so a default
 // claude-code agent boots with the role as its first user message),
-// and falls back to spawning the agent bare otherwise (so test agents
-// like `sleep 30` and consumers without a role file installed are
-// unaffected). Returns the session name and whether a spawn actually
+// and spawns the agent bare otherwise. A claude or codex agent in a
+// project without a role file gets BundledCoordinatorRole instead. Returns the session name and whether a spawn actually
 // happened.
 func EnsureCoordinator(projectRoot string) (string, bool, error) {
 	session := CoordinatorSessionName(projectRoot)
@@ -110,9 +109,12 @@ func EnsureCoordinator(projectRoot string) (string, bool, error) {
 	if err != nil {
 		return "", false, err
 	}
-	cmd, err := coordinatorLaunchCommand(projectRoot, agent, rolePath, coordinatorSettings(tomlCfg))
+	cmd, notice, err := coordinatorLaunchCommand(projectRoot, agent, rolePath, coordinatorSettings(tomlCfg))
 	if err != nil {
 		return "", false, err
+	}
+	if notice != "" {
+		warnRoleOnce("%s", notice)
 	}
 	args = append(args, cmd)
 	out, err := callbudget.Command("tmux", args...).CombinedOutput()
@@ -288,11 +290,11 @@ func CoordinatorRespawnShell(projectRoot string) string {
 	}
 	cfg := LoadCoordinatorConfigWarn(projectRoot)
 	agent := coordinatorAgent(cfg)
-	cmd, err := coordinatorLaunchCommand(projectRoot, agent, rolePath, coordinatorSettings(cfg))
+	cmd, _, err := coordinatorLaunchCommand(projectRoot, agent, rolePath, coordinatorSettings(cfg))
 	if err != nil {
 		// The spawn refused these settings too; respawn without them
 		// rather than print a command that cannot run.
-		cmd, _ = coordinatorLaunchCommand(projectRoot, agent, rolePath, task.AgentSettings{})
+		cmd, _, _ = coordinatorLaunchCommand(projectRoot, agent, rolePath, task.AgentSettings{})
 	}
 	return cmd
 }
@@ -300,12 +302,28 @@ func CoordinatorRespawnShell(projectRoot string) string {
 // coordinatorLaunchCommand is coordinatorShellCommand behind the
 // sandbox refresh: the coordinator is respawned inside its long-lived
 // session, whose SPORE_SANDBOX_SETTINGS dates from session creation.
-func coordinatorLaunchCommand(projectRoot, agent, rolePath string, st task.AgentSettings) (string, error) {
-	cmd, err := coordinatorShellCommand(agent, rolePath, st)
+// A claude or codex agent in a project without a role file gets the
+// bundled one; the command looks each time it runs, so a role file
+// added or removed later counts. notice is for the caller to print
+// when the launch is its own.
+func coordinatorLaunchCommand(projectRoot, agent, rolePath string, st task.AgentSettings) (cmd, notice string, err error) {
+	cmd, err = coordinatorShellCommand(agent, rolePath, st)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	return sandbox.RefreshShell(projectRoot) + cmd, nil
+	if isClaudeAgent(agent) || isCodexAgent(agent) {
+		var bundled string
+		bundled, notice = coordinatorRoleFallback(projectRoot, rolePath)
+		if bundled != "" {
+			fallback, err := coordinatorShellCommand(agent, bundled, st)
+			if err != nil {
+				return "", "", err
+			}
+			cmd = fmt.Sprintf("if %s; then echo %s >&2; %s; else %s; fi",
+				roleAbsentTest(rolePath), shellSingleQuote(strings.TrimSpace(bundledRoleNotice(rolePath))), fallback, cmd)
+		}
+	}
+	return sandbox.RefreshShell(projectRoot) + cmd, notice, nil
 }
 
 // coordinatorShellCommand builds the shell snippet tmux runs for the
@@ -328,7 +346,7 @@ func coordinatorShellCommand(agent, rolePath string, st task.AgentSettings) (str
 
 func bodyShellCommand(cmdWithBody, cmdBare, rolePath string) string {
 	return fmt.Sprintf(
-		`if [ -r %[1]s ] && [ -s %[1]s ]; then exec %[2]s "$(cat %[1]s)"; else exec %[3]s; fi`,
+		`if [ -r %[1]s ] && [ -s %[1]s ] && grep -q '[^[:space:]]' %[1]s; then exec %[2]s "$(cat %[1]s)"; else exec %[3]s; fi`,
 		shellSingleQuote(rolePath), cmdWithBody, cmdBare,
 	)
 }

@@ -27,8 +27,11 @@ whole job.
   no wheel, no shell prompt. Tmux sessions live in spore's tmux
   server, not root's. spore-attach has two landing modes:
   - bare invocation (the primary operator key, no `command=` in
-    authorized_keys): attaches to the singleton coordinator. If the
-    coordinator is down, falls back to `spore/pilot/default` so the
+    authorized_keys): attaches to the only coordinator, or offers a
+    numbered pick when several projects run one (`spore-attach coord
+    <project>` attaches directly; without a TTY it lists them and
+    exits 1; see `docs/fleet-module.md`, "Operator login"). If no
+    coordinator is up, falls back to `spore/pilot/default` so the
     SSH does not bounce, and prints the recovery line. This is what
     the local `coord` window connects to: `ssh -t spore@<ip>` is
     enough.

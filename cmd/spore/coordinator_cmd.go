@@ -319,7 +319,7 @@ func runCoordinatorTokenMonitor(_ []string) int {
 		SoftCap:  envInt("SPORE_COORDINATOR_TOKEN_SOFT"),
 		HardCap:  envInt("SPORE_COORDINATOR_TOKEN_WRAP"),
 		ForceCap: envInt("SPORE_COORDINATOR_TOKEN_FORCE"),
-		Respawn:  fleet.CoordinatorRespawnShell(root),
+		Respawn:  func() string { return fleet.CoordinatorRespawnShell(root) },
 	}
 
 	result := tokenmonitor.Check(cfg, payload)

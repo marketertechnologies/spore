@@ -17,9 +17,13 @@
 #     operator factor common respawn / wrap-up / operating-regime
 #     boilerplate out of per-project role files.
 #   $SPORE_COORDINATOR_ROLE - project-specific delta set by the
-#     kernel to <project>/bootstrap/coordinator/role.md.
+#     kernel to <project>/bootstrap/coordinator/role.md, or to the
+#     configured override; unset means that default path.
 # When both are readable and non-empty they are concatenated with a
 # blank line between them.
+# A project with no role.md gets the role bundled in the spore binary
+# (`spore coordinator role-brief`). Any other role file that is missing,
+# unreadable or blank is reported on stderr and not replaced.
 #
 # Override knobs:
 #   SPORE_COORDINATOR_PROVIDER     claude or codex (default: claude)
@@ -41,7 +45,11 @@ export PATH="/run/current-system/sw/bin:${PATH}"
 provider="${SPORE_COORDINATOR_PROVIDER:-claude}"
 model="${SPORE_COORDINATOR_MODEL:-}"
 effort="${SPORE_COORDINATOR_EFFORT:-}"
-role="${SPORE_COORDINATOR_ROLE:-}"
+root="${SPORE_PROJECT_ROOT:-$PWD}"
+role="${SPORE_COORDINATOR_ROLE:-$root/bootstrap/coordinator/role.md}"
+if [[ "$role" != /* ]]; then
+  role="$root/$role"
+fi
 shared="${SPORE_COORDINATOR_ROLE_SHARED:-${XDG_CONFIG_HOME:-$HOME/.config}/spore/coordinator-role.md}"
 
 payload=""
@@ -49,8 +57,34 @@ if [[ -r "$shared" && -s "$shared" ]]; then
   payload+=$(cat "$shared")
   payload+=$'\n\n'
 fi
-if [[ -n "$role" && -r "$role" && -s "$role" ]]; then
-  payload+=$(cat "$role")
+role_body=""
+if [[ -f "$role" && -r "$role" ]]; then
+  role_body=$(cat "$role") || role_body=""
+fi
+# A dangling symlink or a directory that cannot be searched on the way to
+# a role means broken, not absent.
+broken=""
+for part in "$role" "${role%/role.md}" "${role%/coordinator/role.md}"; do
+  if [[ -L "$part" && ! -e "$part" ]]; then
+    broken="$part is a dangling symlink"
+  elif [[ -d "$part" && ! -x "$part" ]]; then
+    broken="$part cannot be searched"
+  fi
+done
+if [[ "$role_body" =~ [^[:space:]] ]]; then
+  payload+=$role_body
+elif [[ -n "$broken" ]]; then
+  echo "spore-coordinator-launch: $broken; starting without a project role" >&2
+elif [[ "$role" == */bootstrap/coordinator/role.md && "${role%/bootstrap/coordinator/role.md}" -ef "$root" &&
+  ! -e "$role" && ! -L "$role" ]]; then
+  if bundled=$(spore coordinator role-brief 2>/dev/null) && [[ -n "$bundled" ]]; then
+    echo "spore-coordinator-launch: no $role; using the coordinator role bundled in spore" >&2
+    payload+=$bundled
+  else
+    echo "spore-coordinator-launch: no $role and spore cannot print its bundled role; starting without a project role" >&2
+  fi
+else
+  echo "spore-coordinator-launch: role file $role is missing, unreadable or blank; starting without it" >&2
 fi
 
 prompt=()
@@ -65,7 +99,7 @@ case "$provider" in
     # inherited value when spore cannot render (missing, too old, no
     # spore.toml).
     if command -v spore >/dev/null 2>&1 &&
-      sb=$(spore sandbox pane-settings --project "${SPORE_PROJECT_ROOT:-$PWD}" 2>/dev/null); then
+      sb=$(spore sandbox pane-settings --project "$root" 2>/dev/null); then
       SPORE_SANDBOX_SETTINGS="$sb"
     fi
     args=(--dangerously-skip-permissions)
