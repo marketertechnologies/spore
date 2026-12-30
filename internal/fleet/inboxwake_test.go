@@ -431,10 +431,10 @@ func TestInboxWake_RealPane(t *testing.T) {
 		t.Fatal(err)
 	}
 	const session = "inboxwake-real"
-	if out, err := exec.Command("tmux", "new-session", "-d", "-s", session, "-x", "120", "-y", "30", "sh "+script).CombinedOutput(); err != nil {
+	if out, err := exec.Command("tmux", "-L", testTmuxSocket, "new-session", "-d", "-s", session, "-x", "120", "-y", "30", "sh "+script).CombinedOutput(); err != nil {
 		t.Fatalf("tmux: %v: %s", err, out)
 	}
-	t.Cleanup(func() { _ = exec.Command("tmux", "kill-session", "-t", session).Run() })
+	t.Cleanup(func() { _ = exec.Command("tmux", "-L", testTmuxSocket, "kill-session", "-t", session).Run() })
 	deadline := time.Now().Add(5 * time.Second)
 	for !paneIdle(session) {
 		if time.Now().After(deadline) {
