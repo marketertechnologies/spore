@@ -43,9 +43,11 @@ func TestCoordinatorLaunchShimRole(t *testing.T) {
 		// files are written under the project root. role is
 		// SPORE_COORDINATOR_ROLE relative to it; "" means the project's
 		// own path, "unset" leaves the variable out.
-		files  map[string]string
-		role   string
-		shared string
+		files map[string]string
+		// dangling is a path under the root made a broken symlink.
+		dangling string
+		role     string
+		shared   string
 		// spore is "" for this build, "none" or "old".
 		spore  string
 		want   string
@@ -64,6 +66,9 @@ func TestCoordinatorLaunchShimRole(t *testing.T) {
 			want: "SHARED\n\n", stderr: "brief.md is missing, unreadable or blank"},
 		{name: "empty project file", files: map[string]string{own: ""}, stderr: "role.md is missing, unreadable or blank"},
 		{name: "another project's missing role", role: "other/" + own, stderr: "is missing, unreadable or blank"},
+		{name: "dangling coordinator dir", dangling: "bootstrap/coordinator", stderr: "bootstrap/coordinator is a dangling symlink"},
+		{name: "dangling bootstrap dir", dangling: "bootstrap", stderr: "bootstrap is a dangling symlink"},
+		{name: "dangling project file", dangling: own, stderr: "role.md is a dangling symlink"},
 		{name: "no spore", spore: "none", stderr: "spore cannot print its bundled role"},
 		{name: "old spore", spore: "old", stderr: "spore cannot print its bundled role"},
 		{name: "no spore, project file", spore: "none", files: map[string]string{own: "PROJECT"}, want: "PROJECT"},
@@ -78,6 +83,15 @@ func TestCoordinatorLaunchShimRole(t *testing.T) {
 						t.Fatal(err)
 					}
 					if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if c.dangling != "" {
+					p := filepath.Join(root, c.dangling)
+					if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(filepath.Join(root, "nowhere"), p); err != nil {
 						t.Fatal(err)
 					}
 				}

@@ -86,7 +86,7 @@ func CoordinatorRolePath(projectRoot string) string {
 // SPORE_TASK_SLUG=coordinator and SPORE_COORDINATOR_ROLE=<path> in the
 // session env. The session's command is a small shell snippet that
 // passes the role file's contents as the agent's first positional
-// arg when the file is readable and non-empty (so a default
+// arg when the file is readable and not blank (so a default
 // claude-code agent boots with the role as its first user message),
 // and spawns the agent bare otherwise. A claude or codex agent in a
 // project without a role file gets BundledCoordinatorRole instead. Returns the session name and whether a spawn actually
@@ -344,7 +344,7 @@ func coordinatorShellCommand(agent, rolePath string, st task.AgentSettings) (str
 
 func bodyShellCommand(cmdWithBody, cmdBare, rolePath string) string {
 	return fmt.Sprintf(
-		`if [ -r %[1]s ] && [ -s %[1]s ]; then exec %[2]s "$(cat %[1]s)"; else exec %[3]s; fi`,
+		`if [ -r %[1]s ] && [ -s %[1]s ] && grep -q '[^[:space:]]' %[1]s; then exec %[2]s "$(cat %[1]s)"; else exec %[3]s; fi`,
 		shellSingleQuote(rolePath), cmdWithBody, cmdBare,
 	)
 }

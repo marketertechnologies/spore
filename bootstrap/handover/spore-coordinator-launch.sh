@@ -58,8 +58,17 @@ role_body=""
 if [[ -f "$role" && -r "$role" ]]; then
   role_body=$(cat "$role") || role_body=""
 fi
+# A dangling symlink on the way to a role is broken, not absent.
+dangling=""
+for link in "$role" "${role%/role.md}" "${role%/coordinator/role.md}"; do
+  if [[ -L "$link" && ! -e "$link" ]]; then
+    dangling="$link"
+  fi
+done
 if [[ "$role_body" =~ [^[:space:]] ]]; then
   payload+=$role_body
+elif [[ -n "$dangling" ]]; then
+  echo "spore-coordinator-launch: $dangling is a dangling symlink; starting without a project role" >&2
 elif [[ "$role" == */bootstrap/coordinator/role.md && "${role%/bootstrap/coordinator/role.md}" -ef "$root" &&
   ! -e "$role" && ! -L "$role" ]]; then
   if bundled=$(spore coordinator role-brief 2>/dev/null) && [[ -n "$bundled" ]]; then

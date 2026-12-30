@@ -40,9 +40,15 @@ func runPane(t *testing.T, dir, cmd string) string {
 	if err != nil {
 		t.Skip("cat not available")
 	}
+	grep, err := exec.LookPath("grep")
+	if err != nil {
+		t.Skip("grep not available")
+	}
 	bin := t.TempDir()
-	if err := os.Symlink(cat, filepath.Join(bin, "cat")); err != nil {
-		t.Fatal(err)
+	for name, path := range map[string]string{"cat": cat, "grep": grep} {
+		if err := os.Symlink(path, filepath.Join(bin, name)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	c := exec.Command(sh, "-c", cmd)
 	c.Dir = dir
@@ -88,6 +94,8 @@ func TestCoordinatorLaunchRole(t *testing.T) {
 		{name: "override", files: map[string]string{"brief.md": "OVERRIDE"}, role: "brief.md", want: "OVERRIDE"},
 		{name: "missing override", role: "gone.md", want: "BARE", warn: "gone.md is missing"},
 		{name: "empty override", files: map[string]string{"brief.md": ""}, role: "brief.md", want: "BARE", warn: "brief.md is empty"},
+		{name: "blank override", files: map[string]string{"brief.md": " \n\t\n"}, role: "brief.md", want: "BARE", warn: "brief.md is empty"},
+		{name: "blank project file", files: map[string]string{"bootstrap/coordinator/role.md": "\n\n  \n"}, want: "BARE", warn: "role.md is empty"},
 		{name: "empty project file", files: map[string]string{"bootstrap/coordinator/role.md": ""}, want: "BARE", warn: "role.md is empty"},
 		{name: "bootstrap is a script", files: map[string]string{"bootstrap": "#!/bin/sh\n"}, want: bundled, warn: "using the bundled"},
 	}
