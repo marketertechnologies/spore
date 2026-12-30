@@ -14,7 +14,7 @@ In this order, one line per section:
 
 1. **Needs you**: an expired login, a usage limit (with its reset time when one is known), escalated role loops, crash loops. "Nothing needs you." when there is none of these.
 2. **Unreadable projects**: any project whose state is missing or damaged. It is never counted as quiet.
-3. **Finished** inside the window (`--since`, default `12h`; a Go duration or days such as `2d`): tasks marked done, and role loops that became ready for review.
+3. **Finished** inside the window (`--since`, default `12h`; a Go duration or days such as `2d`): tasks marked done, and role loops that became ready for review. A task closed with `--force` over unmerged commits is said to be closed that way, not done: it may have been dropped or squash-merged.
 4. **Running**: tasks with a live session, with the phase and reviewer round of a role loop. When tmux cannot be reached it says that it does not know what is running.
 5. **Quiet**: how many projects have nothing in the sections above.
 
@@ -25,9 +25,9 @@ Running: dark mode in web app, in first review round 2.
 3 projects are quiet.
 ```
 
-Slugs and project names are read as words, at most four and three of them. Each section names a few entries and says how many it left out; if the text would still exceed 80 words, sections name fewer entries or give only a count. Times are spoken in the host's time zone.
+Slugs and project names are read as words, at most four and three of them; a shortened name never ends on a word such as "the" or "of". A ticket key that opens or closes a task slug (`hk-1254`) is an id, so it is left out, unless fewer than two words would remain. Each section names a few entries and says how many it left out; if the text would still exceed 80 words, sections name fewer entries or give only a count. Times are spoken in the host's time zone.
 
-`--project` takes the main repo's basename, the name `spore report` uses. The login and the usage limit belong to the account, so they are reported whichever project is chosen.
+`--project` takes the main repo's basename, the name `spore report` uses. The login and the usage limit belong to the account, so they are reported whichever project is chosen. A name no project has is answered with "I know of no project called ...".
 
 ## Where the facts come from
 
@@ -55,13 +55,13 @@ Only `status: active` tasks are looked at for escalations, crash loops and runni
 | `sessions_known` | false when tmux could not be reached; `running` is then empty and means nothing |
 | `alerts_known` | false when the alert claims could not be read |
 | `needs_you[]` | `kind` (`login`, `usage_limit`, `escalated`, `crash_loop`); `project` and `task` when it has them; `role` on a crash loop (`coordinator`, `worker`, `engineer`, `reviewer-A`, `reviewer-B`); `resets_at` and `resume_gave_up` on a usage limit |
-| `finished[]` | `project`, `task`, `outcome` (`done`, `ready_for_review`), `at`; newest first |
+| `finished[]` | `project`, `task`, `outcome` (`done`, `ready_for_review`, `closed_unmerged`), `at`; newest first |
 | `running[]` | `project`, `task`, `type` (`worker`, `role_loop`); for a role loop `phase` (as in `docs/role-loop.md`), `reviewer` (`A`, `B`) and `reviewer_round` (the round being reviewed or revised against) |
 | `quiet_projects` | count |
 | `unreadable[]` | `project`, `reason`; one entry per reason |
 | `left_out` | `needs_you`, `finished`, `running`, `unreadable`: how many entries `speech` did not name (for `unreadable`, how many projects) |
 
-`reason` is one of `no_project_root`, `project_missing`, `history_unreadable` (the ledger cannot be read or holds a damaged line), `tasks_unreadable`, `task_file_corrupt`, `role_state_corrupt`, `limit_state_corrupt`, `worker_state_corrupt`.
+`reason` is one of `no_project_root`, `project_missing`, `history_unreadable` (the ledger cannot be read or holds a damaged line), `tasks_unreadable`, `task_file_corrupt`, `role_state_corrupt`, `limit_state_corrupt`, `worker_state_corrupt`, `unknown_project` (`--project` named nothing on this host).
 
 The command exits 0 when it answered, 1 when the spore state dir itself cannot be read, and 2 on bad flags.
 

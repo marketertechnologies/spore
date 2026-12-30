@@ -2,6 +2,7 @@ package brief
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -74,7 +75,11 @@ func say(b *Brief, c caps) (string, LeftOut) {
 			projects = append(projects, p)
 		}
 	}
-	if len(projects) > 0 {
+	switch {
+	case b.unknown != "":
+		out = append(out, "I know of no project called "+words(b.unknown, projectWords)+".")
+		return strings.Join(out, "\n"), left
+	case len(projects) > 0:
 		named := first(projects, c.unreadable)
 		left.Unreadable = len(projects) - len(named)
 		out = append(out, "I could not read all the state of "+list(named, left.Unreadable, ", ")+".")
@@ -88,8 +93,11 @@ func say(b *Brief, c caps) (string, LeftOut) {
 			var items []string
 			for _, f := range first(b.Finished, c.finished) {
 				what := " is done"
-				if f.Outcome == OutcomeReady {
+				switch f.Outcome {
+				case OutcomeReady:
 					what = " is ready for review"
+				case OutcomeClosedUnmerged:
+					what = " was closed with unmerged commits"
 				}
 				items = append(items, b.where(f.Task, f.Project)+what)
 			}
@@ -182,19 +190,46 @@ func stage(r Run) string {
 }
 
 func (b *Brief) where(slug, project string) string {
+	name := words(withoutTicket(slug), taskWords)
 	if b.scoped {
-		return words(slug, taskWords)
+		return name
 	}
-	return words(slug, taskWords) + " in " + words(project, projectWords)
+	return name + " in " + words(project, projectWords)
 }
+
+// ticketKey matches a tracker key such as "hk-1254" or "mt3-9442" that
+// opens or closes a slug.
+var ticketKey = regexp.MustCompile(`^[a-z][a-z0-9]{1,4}-[0-9]{2,}-|-[a-z][a-z0-9]{1,4}-[0-9]{2,}$`)
+
+// withoutTicket drops ticket keys, which are ids. A key stays when
+// under two words would be left: "bump-go-126" is not a ticket.
+func withoutTicket(slug string) string {
+	if rest := ticketKey.ReplaceAllString(slug, ""); len(splitWords(rest)) >= 2 {
+		return rest
+	}
+	return slug
+}
+
+// fillers are the words a shortened name must not end on.
+var fillers = []string{"a", "an", "and", "at", "by", "for", "from", "in", "of", "on", "or", "per", "the", "to", "with"}
 
 // words turns a slug into at most max speakable words.
 func words(slug string, max int) string {
-	f := strings.FieldsFunc(slug, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+	f := splitWords(slug)
 	if len(f) == 0 {
 		return "something unnamed"
 	}
-	return strings.Join(first(f, max), " ")
+	if len(f) > max {
+		f = f[:max]
+		for len(f) > 1 && slices.Contains(fillers, f[len(f)-1]) {
+			f = f[:len(f)-1]
+		}
+	}
+	return strings.Join(f, " ")
+}
+
+func splitWords(slug string) []string {
+	return strings.FieldsFunc(slug, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
 }
 
 func first[T any](xs []T, n int) []T {

@@ -250,6 +250,30 @@ func TestCollect(t *testing.T) {
 			speech: []string{"Nothing needs you.", "Finished: tidy docs in web is ready for review; and add retry in web is done.", "Nothing is running."},
 		},
 		{
+			name: "forced done over unmerged commits",
+			setup: func(h *host) {
+				h.project("web")
+				at := testNow.Add(-time.Hour)
+				h.event("web", events.Event{Kind: events.TaskDone, Slug: "old-idea", TS: at, Fields: map[string]string{"unmerged_discarded": "3"}})
+				h.event("web", events.Event{Kind: events.RolePhase, Slug: "old-idea", Detail: "done", TS: at.Add(time.Minute)})
+			},
+			speech: []string{"Nothing needs you.", "Finished: old idea in web was closed with unmerged commits.", "Nothing is running."},
+			check: func(t *testing.T, b Brief) {
+				if len(b.Finished) != 1 || b.Finished[0].Outcome != OutcomeClosedUnmerged {
+					t.Errorf("finished = %+v", b.Finished)
+				}
+			},
+		},
+		{
+			name: "live session with a damaged task file",
+			setup: func(h *host) {
+				root := h.project("web")
+				h.write(filepath.Join(root, "tasks", "fix.md"), "---\nstatus active\n")
+				h.sessions = []string{"spore/web/fix"}
+			},
+			speech: []string{"Nothing needs you.", "I could not read all the state of web.", "Running: fix in web, with a worker."},
+		},
+		{
 			name: "running with phase and round",
 			setup: func(h *host) {
 				root := h.project("web")
@@ -418,10 +442,32 @@ func TestProjectFilter(t *testing.T) {
 		t.Errorf("speech:\n%s\nwant:\n%s", b.Speech, want)
 	}
 
-	o.Project = "nope"
+	o.Project = "wbe"
 	b = h.collect(o)
-	if len(b.Unreadable) != 1 || b.Unreadable[0] != (Unreadable{Project: "nope", Reason: ReasonNoRoot}) || b.QuietProjects != 0 {
+	want = "Needs you. The login has expired.\nI know of no project called wbe."
+	if b.Speech != want {
+		t.Errorf("speech:\n%s\nwant:\n%s", b.Speech, want)
+	}
+	if !slices.Equal(b.Unreadable, []Unreadable{{Project: "wbe", Reason: ReasonUnknownProject}}) || b.QuietProjects != 0 {
 		t.Errorf("unknown project: %+v quiet %d", b.Unreadable, b.QuietProjects)
+	}
+}
+
+func TestSpokenTaskNames(t *testing.T) {
+	for slug, want := range map[string]string{
+		"coordinator-inbox-past-the-wake-limit": "coordinator inbox past",
+		"tidy-the":                              "tidy the",
+		"hk-761-drop-stale-activation-error":    "drop stale activation error",
+		"mt3-9442-recipes-subcommand":           "recipes subcommand",
+		"fix-vitec-hk-1254":                     "fix vitec",
+		"bump-go-126":                           "bump go 126",
+		"fix-http-500-on-login":                 "fix http 500",
+		"rollout-phase-2":                       "rollout phase 2",
+	} {
+		b := Brief{scoped: true}
+		if got := b.where(slug, ""); got != want {
+			t.Errorf("%s = %q, want %q", slug, got, want)
+		}
 	}
 }
 

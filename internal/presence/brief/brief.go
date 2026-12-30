@@ -33,6 +33,9 @@ const (
 const (
 	OutcomeDone  = "done"
 	OutcomeReady = "ready_for_review"
+	// OutcomeClosedUnmerged is a forced done over commits the base does
+	// not reach: abandoned, or squash-merged. The ledger cannot tell.
+	OutcomeClosedUnmerged = "closed_unmerged"
 )
 
 // Types of a Run.
@@ -51,6 +54,9 @@ const (
 	ReasonRoleState   = "role_state_corrupt"
 	ReasonLimitState  = "limit_state_corrupt"
 	ReasonWorkerState = "worker_state_corrupt"
+	// ReasonUnknownProject marks an Options.Project nothing on the host
+	// knows.
+	ReasonUnknownProject = "unknown_project"
 )
 
 // RoleWorker and RoleCoordinator are the Need roles that are not role
@@ -79,6 +85,8 @@ type Brief struct {
 	// project name out.
 	scoped   bool
 	projects int
+	// unknown is the Options.Project that names no project.
+	unknown string
 }
 
 // Need is one thing only the operator can clear. Login and usage limit
@@ -168,8 +176,13 @@ func Collect(o Options) (Brief, error) {
 	}
 	limits := readLimits(names)
 
-	if o.Project != "" {
+	switch {
+	case o.Project == "":
+	case slices.Contains(names, o.Project):
 		names = []string{o.Project}
+	default:
+		names, b.unknown = nil, o.Project
+		b.Unreadable = append(b.Unreadable, Unreadable{Project: o.Project, Reason: ReasonUnknownProject})
 	}
 	b.projects = len(names)
 	for _, name := range names {
@@ -295,6 +308,8 @@ type collector struct {
 	claims   []hooks.Claim
 
 	reasons []string
+	// damaged holds the slugs whose task file does not parse.
+	damaged map[string]bool
 }
 
 func (c *collector) unreadable(reason string) {
@@ -358,9 +373,12 @@ func (c *collector) history() {
 		switch {
 		case e.Kind == events.TaskDone:
 			f.Outcome = OutcomeDone
+			if e.Fields["unmerged_discarded"] != "" {
+				f.Outcome = OutcomeClosedUnmerged
+			}
 			last[e.Slug] = f
 		case e.Kind == events.RolePhase && e.Detail == string(fleet.PhaseDone):
-			if last[e.Slug].Outcome != OutcomeDone {
+			if o := last[e.Slug].Outcome; o != OutcomeDone && o != OutcomeClosedUnmerged {
 				f.Outcome = OutcomeReady
 				last[e.Slug] = f
 			}
@@ -387,8 +405,12 @@ func (c *collector) tasks(root string) map[string]*taskState {
 		c.unreadable(ReasonTasks)
 		return nil
 	}
-	if slices.ContainsFunc(bad, func(f string) bool { return !strings.EqualFold(f, "README.md") }) {
-		c.unreadable(ReasonTaskFile)
+	c.damaged = map[string]bool{}
+	for _, f := range bad {
+		if !strings.EqualFold(f, "README.md") {
+			c.unreadable(ReasonTaskFile)
+			c.damaged[strings.TrimSuffix(f, ".md")] = true
+		}
 	}
 	out := map[string]*taskState{}
 	for _, m := range metas {
@@ -453,8 +475,8 @@ func validRoleFiles(root, slug string) bool {
 	return true
 }
 
-// running lists the tasks with a live session. tasks is nil when the
-// project's tasks could not be read; its sessions are then listed bare.
+// running lists the tasks with a live session. A session whose task
+// cannot be read (tasks is nil, or its file is damaged) is listed bare.
 func (c *collector) running(tasks map[string]*taskState) {
 	live := map[string]string{}
 	for _, s := range c.sessions {
@@ -479,7 +501,7 @@ func (c *collector) running(tasks map[string]*taskState) {
 	sort.Strings(slugs)
 	for _, slug := range slugs {
 		r := Run{Project: c.name, Task: slug, Type: live[slug]}
-		if tasks != nil {
+		if tasks != nil && !c.damaged[slug] {
 			t := tasks[slug]
 			// Paused and blocked tasks keep their sessions; they are
 			// not running.
