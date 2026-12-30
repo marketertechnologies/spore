@@ -38,6 +38,9 @@ type message struct {
 	ID   string    `json:"id,omitempty"`
 	Text string    `json:"text"`
 	At   time.Time `json:"at"`
+	// Ended is a queued message whose incident is over: it is still
+	// delivered, but must not dedupe the next one.
+	Ended bool `json:"ended,omitempty"`
 }
 
 const (
@@ -131,13 +134,22 @@ func (r *record) save(dir string) error {
 	return os.Rename(tmp, filepath.Join(dir, recordFile))
 }
 
-func (r *record) queued(key string) bool {
-	for _, m := range r.Outbox {
-		if m.Key == key {
-			return true
+// queued returns the undelivered message for key, nil when none.
+func (r *record) queued(key string) *message {
+	for i := range r.Outbox {
+		if r.Outbox[i].Key == key {
+			return &r.Outbox[i]
 		}
 	}
-	return false
+	return nil
+}
+
+// end forgets that the incident under key was sent or is waiting to be.
+func (r *record) end(key string) {
+	delete(r.Sent, key)
+	if m := r.queued(key); m != nil {
+		m.Ended = true
+	}
 }
 
 // prune bounds the record. Entries for incidents still live are kept

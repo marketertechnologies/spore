@@ -550,10 +550,67 @@ func TestUsageLimitResetAndClaimAgain(t *testing.T) {
 	h.pass(want)
 }
 
+func TestEndedIncidentDoesNotDedupeTheNext(t *testing.T) {
+	h := newHost(t)
+	root := t.TempDir()
+	events.NoteRoot("grocery", root)
+	h.done("grocery", "seed")
+	h.pass()
+
+	h.ep.set(http.StatusServiceUnavailable)
+	h.done("grocery", "export")
+	h.record("grocery", events.Event{Kind: events.RolePhase, Slug: "import", Detail: "escalated",
+		Fields: map[string]string{"reviewer": "A", "reviewer_round": "3"}})
+	if err := h.run(); err == nil {
+		t.Fatal("want a send error")
+	}
+	h.record("grocery", events.Event{Kind: events.TaskStart, Slug: "export"})
+	h.record("grocery", events.Event{Kind: events.TaskStart, Slug: "import"})
+	if err := h.run(); err == nil {
+		t.Fatal("want a send error")
+	}
+	h.ep.set(http.StatusOK)
+	h.pass("grocery: finished, export", "grocery: needs you, import escalated")
+
+	h.done("grocery", "export")
+	writeFile(t, filepath.Join(root, ".spore", "import", "state", "escalated-A-3"), "")
+	h.pass("grocery: finished, export", "grocery: needs you, import escalated")
+	h.pass()
+}
+
+func TestOldMarkerIsNotSent(t *testing.T) {
+	h := newHost(t)
+	root := t.TempDir()
+	events.NoteRoot("grocery", root)
+	h.done("grocery", "seed")
+	h.pass()
+
+	// Raised after the first run, while the sender was off.
+	dir := filepath.Join(h.state, "spore", "presence")
+	rec, _, err := loadRecord(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Started = time.Now().Add(-4 * outboxMaxAge)
+	if err := rec.save(dir); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(root, ".spore", "export", "state", "escalated-A-3")
+	writeFile(t, marker, "")
+	old := time.Now().Add(-outboxMaxAge - time.Hour)
+	if err := os.Chtimes(marker, old, old); err != nil {
+		t.Fatal(err)
+	}
+	h.pass()
+}
+
 func TestKinds(t *testing.T) {
 	h := newHost(t)
+	root := t.TempDir()
+	events.NoteRoot("grocery", root)
 	h.cfg.Kinds = map[string]bool{KindFinished: true}
 	h.pass()
+	writeFile(t, filepath.Join(root, ".spore", "a", "state", "escalated-A-3"), "")
 	h.login(`{"loggedIn": false}`)
 	h.claim("usage-limit")
 	h.record("grocery", events.Event{Kind: events.WorkerCrashLoop, Slug: "a"})

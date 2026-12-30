@@ -98,6 +98,8 @@ The text is a fixed template plus the project, the slug and a parsed time. Event
 
 - Each incident is sent once. The sender keeps its own record in `<state dir>/spore/presence/notify.json`, because claims are released after a later successful turn; a claim released and raised again is a new incident.
 - The first run records the current position of every ledger and escalation marker and sends no history. A claim or a logged-out state that is live then is sent.
+- After a long stop, ledger events and escalation markers older than 7 days are not sent.
+- What happens while a kind is left out of `kinds` is not sent after it is added back. A claim, logged-out state or login-expiry window that is still live then is current state and is sent.
 - A failed send is not recorded and is retried on the next pass; a pass stops at its first failure. Send timeout is 10 seconds, redirects are not followed, and errors never name the URL, topic or token. Undelivered ledger messages are dropped after 7 days. A state (claim, marker, login) that ends before it could be sent is not sent.
 - A project whose files cannot be read is reported on stderr and the command exits non-zero after sending the rest.
 - `--dry-run` prints what a pass would send and records nothing.

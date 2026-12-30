@@ -28,8 +28,8 @@ type stateSignals struct {
 	// read, so their absence from live means nothing.
 	unknown []string
 	msgs    map[string]message
-	// history marks keys that predate the first run and are recorded
-	// without being sent.
+	// history marks keys that predate the first run, or are too old to
+	// be news; they are recorded without being sent.
 	history map[string]bool
 	// scanned holds the projects whose markers were listed: only
 	// their missing markers are known to be gone.
@@ -157,7 +157,7 @@ func limitReset(entries []fs.DirEntry, now time.Time) time.Time {
 
 // markers reads the escalation markers of one project's role tasks. A
 // project whose root is unrecorded or absent is left unscanned.
-func (s *stateSignals) markers(project string, started time.Time) error {
+func (s *stateSignals) markers(project string, started, now time.Time) error {
 	path, err := events.Path(project)
 	if err != nil {
 		return nil
@@ -213,7 +213,7 @@ func (s *stateSignals) markers(project string, started time.Time) error {
 			id := strconv.FormatInt(fi.ModTime().UnixNano(), 10)
 			s.live[key] = id
 			s.msgs[key] = message{Key: key, Kind: KindNeedsYou, ID: id, Text: textEscalated(project, slug)}
-			s.history[key] = fi.ModTime().Before(started)
+			s.history[key] = fi.ModTime().Before(started) || now.Sub(fi.ModTime()) > outboxMaxAge
 		}
 	}
 	return errors.Join(errs...)

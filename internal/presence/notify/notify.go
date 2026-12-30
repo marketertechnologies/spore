@@ -36,7 +36,6 @@ type pass struct {
 	errs  []error
 }
 
-// SendTest sends the fixed test message.
 func SendTest(c Config) error {
 	return send(c, textTest)
 }
@@ -78,7 +77,7 @@ func Run(cfg Config, opt Options) error {
 	login, errs := p.state.claims(p.now)
 	p.errs = append(p.errs, errs...)
 	for _, b := range batches {
-		if err := p.state.markers(b.project, rec.Started); err != nil {
+		if err := p.state.markers(b.project, rec.Started, p.now); err != nil {
 			p.errs = append(p.errs, err)
 		}
 	}
@@ -131,7 +130,9 @@ func (p *pass) deliver(dir string, due []message, out io.Writer) {
 		if id == "" {
 			id = p.state.live[m.Key]
 		}
-		p.rec.Sent[m.Key] = sentEntry{ID: id, At: p.now}
+		if !m.Ended {
+			p.rec.Sent[m.Key] = sentEntry{ID: id, At: p.now}
+		}
 		p.drop(m.Key)
 		if err := p.rec.save(dir); err != nil {
 			p.errs = append(p.errs, fmt.Errorf("sent record: %w", err))
@@ -232,16 +233,29 @@ func (p *pass) event(project string, e events.Event) {
 	id := project + "/" + e.Slug
 	finished := prefixFinished + id
 	queue := func(key, kind, text string) {
-		if _, ok := p.rec.Sent[key]; ok || stale || p.rec.queued(key) || !p.cfg.Enabled(kind) {
+		if _, ok := p.rec.Sent[key]; ok || stale || !p.cfg.Enabled(kind) {
+			return
+		}
+		if m := p.rec.queued(key); m != nil {
+			m.Ended, m.At = false, p.now
 			return
 		}
 		p.rec.Outbox = append(p.rec.Outbox, message{Key: key, Kind: kind, Text: text, At: p.now})
 	}
 	// forget lets a task that moved on raise the same incident again.
 	forget := func() {
+		over := func(key string) bool {
+			_, live := p.state.live[key]
+			return !live && strings.HasPrefix(key, prefixEscalated+id+"/")
+		}
 		for key := range p.rec.Sent {
-			if _, live := p.state.live[key]; !live && strings.HasPrefix(key, prefixEscalated+id+"/") {
-				delete(p.rec.Sent, key)
+			if over(key) {
+				p.rec.end(key)
+			}
+		}
+		for _, m := range p.rec.Outbox {
+			if over(m.Key) {
+				p.rec.end(m.Key)
 			}
 		}
 	}
@@ -249,7 +263,7 @@ func (p *pass) event(project string, e events.Event) {
 
 	switch e.Kind {
 	case events.TaskStart:
-		delete(p.rec.Sent, finished)
+		p.rec.end(finished)
 		forget()
 	case events.TaskDone:
 		queue(finished, KindFinished, textFinished(project, e.Slug))
@@ -259,11 +273,11 @@ func (p *pass) event(project string, e events.Event) {
 			forget()
 			queue(finished, KindFinished, textFinished(project, e.Slug))
 		case string(fleet.PhaseEscalated):
-			delete(p.rec.Sent, finished)
+			p.rec.end(finished)
 			key := prefixEscalated + id + "/" + e.Fields["reviewer"] + "-" + e.Fields["reviewer_round"]
 			queue(key, KindNeedsYou, textEscalated(project, e.Slug))
 		default:
-			delete(p.rec.Sent, finished)
+			p.rec.end(finished)
 			forget()
 		}
 	case events.WorkerCrashLoop, events.RoleCrashLoop:
@@ -291,9 +305,9 @@ func (p *pass) stateDue() []message {
 		case ok && held.ID == "":
 			p.rec.Sent[key] = sentEntry{ID: m.ID, At: held.At}
 		case ok && held.ID == m.ID:
-		case p.state.history[key]:
+		case p.state.history[key], !p.cfg.Enabled(m.Kind) && strings.HasPrefix(key, prefixEscalated):
 			p.rec.Sent[key] = sentEntry{ID: m.ID, At: p.now}
-		case !p.rec.queued(key) && p.cfg.Enabled(m.Kind):
+		case p.rec.queued(key) == nil && p.cfg.Enabled(m.Kind):
 			due = append(due, m)
 		}
 	}
