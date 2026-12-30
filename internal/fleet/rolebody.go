@@ -51,6 +51,12 @@ func ResolveRoleBody(projectRoot, name string) (string, error) {
 	if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
 		warnRoleOnce("rolespawn: %s has no %s; using the bundled body alongside project overrides\n", dir, name)
 	}
+	return materializeRole(projectRoot, name, body)
+}
+
+// materializeRole writes a bundled role body under
+// <StateDirForProject>/roles/<sha>/<name> and returns that path.
+func materializeRole(projectRoot, name string, body []byte) (string, error) {
 	state, err := task.StateDirForProject(projectRoot)
 	if err != nil {
 		return "", err
@@ -123,15 +129,19 @@ func (e *RoleBodyError) Error() string {
 	return fmt.Sprintf("rolespawn: project role body %s %s", e.Path, e.Reason)
 }
 
-// projectRoleBody returns the project override for name, or "" when
+// projectRoleBody is projectFile for bootstrap/roles/<name>.
+func projectRoleBody(projectRoot, name string) (string, error) {
+	return projectFile(projectRoot, "bootstrap", "roles", name)
+}
+
+// projectFile returns the role file at parts under root, or "" when
 // a path component is absent or a parent is not a directory. A
 // component that exists but is broken (dangling symlink, unreadable,
 // a body that is not a regular file or holds only whitespace) is a
 // *RoleBodyError, not an absence: falling back would silently drop a
 // customized body.
-func projectRoleBody(projectRoot, name string) (string, error) {
-	p := projectRoot
-	parts := []string{"bootstrap", "roles", name}
+func projectFile(root string, parts ...string) (string, error) {
+	p := root
 	for i, part := range parts {
 		p = filepath.Join(p, part)
 		_, err := os.Lstat(p)

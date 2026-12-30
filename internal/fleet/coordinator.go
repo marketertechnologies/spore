@@ -88,9 +88,8 @@ func CoordinatorRolePath(projectRoot string) string {
 // passes the role file's contents as the agent's first positional
 // arg when the file is readable and non-empty (so a default
 // claude-code agent boots with the role as its first user message),
-// and falls back to spawning the agent bare otherwise (so test agents
-// like `sleep 30` and consumers without a role file installed are
-// unaffected). Returns the session name and whether a spawn actually
+// and spawns the agent bare otherwise. A claude or codex agent in a
+// project without a role file gets BundledCoordinatorRole instead. Returns the session name and whether a spawn actually
 // happened.
 func EnsureCoordinator(projectRoot string) (string, bool, error) {
 	session := CoordinatorSessionName(projectRoot)
@@ -300,10 +299,27 @@ func CoordinatorRespawnShell(projectRoot string) string {
 // coordinatorLaunchCommand is coordinatorShellCommand behind the
 // sandbox refresh: the coordinator is respawned inside its long-lived
 // session, whose SPORE_SANDBOX_SETTINGS dates from session creation.
+// A claude or codex agent in a project without a role file gets the
+// bundled one; the command looks again each time it runs, so a role
+// file added later wins.
 func coordinatorLaunchCommand(projectRoot, agent, rolePath string, st task.AgentSettings) (string, error) {
 	cmd, err := coordinatorShellCommand(agent, rolePath, st)
 	if err != nil {
 		return "", err
+	}
+	if isClaudeAgent(agent) || isCodexAgent(agent) {
+		bundled, notice := coordinatorRoleFallback(projectRoot, rolePath)
+		if notice != "" {
+			warnRoleOnce("%s", notice)
+		}
+		if bundled != "" {
+			fallback, err := coordinatorShellCommand(agent, bundled, st)
+			if err != nil {
+				return "", err
+			}
+			cmd = fmt.Sprintf("if [ ! -e %[1]s ] && [ ! -L %[1]s ]; then %[2]s; else %[3]s; fi",
+				shellSingleQuote(rolePath), fallback, cmd)
+		}
 	}
 	return sandbox.RefreshShell(projectRoot) + cmd, nil
 }
