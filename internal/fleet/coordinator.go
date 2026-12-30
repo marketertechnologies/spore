@@ -109,9 +109,12 @@ func EnsureCoordinator(projectRoot string) (string, bool, error) {
 	if err != nil {
 		return "", false, err
 	}
-	cmd, err := coordinatorLaunchCommand(projectRoot, agent, rolePath, coordinatorSettings(tomlCfg))
+	cmd, notice, err := coordinatorLaunchCommand(projectRoot, agent, rolePath, coordinatorSettings(tomlCfg))
 	if err != nil {
 		return "", false, err
+	}
+	if notice != "" {
+		warnRoleOnce("%s", notice)
 	}
 	args = append(args, cmd)
 	out, err := callbudget.Command("tmux", args...).CombinedOutput()
@@ -287,11 +290,11 @@ func CoordinatorRespawnShell(projectRoot string) string {
 	}
 	cfg := LoadCoordinatorConfigWarn(projectRoot)
 	agent := coordinatorAgent(cfg)
-	cmd, err := coordinatorLaunchCommand(projectRoot, agent, rolePath, coordinatorSettings(cfg))
+	cmd, _, err := coordinatorLaunchCommand(projectRoot, agent, rolePath, coordinatorSettings(cfg))
 	if err != nil {
 		// The spawn refused these settings too; respawn without them
 		// rather than print a command that cannot run.
-		cmd, _ = coordinatorLaunchCommand(projectRoot, agent, rolePath, task.AgentSettings{})
+		cmd, _, _ = coordinatorLaunchCommand(projectRoot, agent, rolePath, task.AgentSettings{})
 	}
 	return cmd
 }
@@ -300,28 +303,27 @@ func CoordinatorRespawnShell(projectRoot string) string {
 // sandbox refresh: the coordinator is respawned inside its long-lived
 // session, whose SPORE_SANDBOX_SETTINGS dates from session creation.
 // A claude or codex agent in a project without a role file gets the
-// bundled one; the command looks again each time it runs, so a role
-// file added later wins.
-func coordinatorLaunchCommand(projectRoot, agent, rolePath string, st task.AgentSettings) (string, error) {
-	cmd, err := coordinatorShellCommand(agent, rolePath, st)
+// bundled one; the command looks each time it runs, so a role file
+// added or removed later counts. notice is for the caller to print
+// when the launch is its own.
+func coordinatorLaunchCommand(projectRoot, agent, rolePath string, st task.AgentSettings) (cmd, notice string, err error) {
+	cmd, err = coordinatorShellCommand(agent, rolePath, st)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if isClaudeAgent(agent) || isCodexAgent(agent) {
-		bundled, notice := coordinatorRoleFallback(projectRoot, rolePath)
-		if notice != "" {
-			warnRoleOnce("%s", notice)
-		}
+		var bundled string
+		bundled, notice = coordinatorRoleFallback(projectRoot, rolePath)
 		if bundled != "" {
 			fallback, err := coordinatorShellCommand(agent, bundled, st)
 			if err != nil {
-				return "", err
+				return "", "", err
 			}
-			cmd = fmt.Sprintf("if [ ! -e %[1]s ] && [ ! -L %[1]s ]; then %[2]s; else %[3]s; fi",
-				shellSingleQuote(rolePath), fallback, cmd)
+			cmd = fmt.Sprintf("if %s; then echo %s >&2; %s; else %s; fi",
+				roleAbsentTest(rolePath), shellSingleQuote(strings.TrimSpace(bundledRoleNotice(rolePath))), fallback, cmd)
 		}
 	}
-	return sandbox.RefreshShell(projectRoot) + cmd, nil
+	return sandbox.RefreshShell(projectRoot) + cmd, notice, nil
 }
 
 // coordinatorShellCommand builds the shell snippet tmux runs for the

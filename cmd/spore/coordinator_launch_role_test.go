@@ -46,7 +46,11 @@ func TestCoordinatorLaunchShimRole(t *testing.T) {
 		files map[string]string
 		// dangling is a path under the root made a broken symlink.
 		dangling string
-		role     string
+		// unsearchable is a directory under the root made mode 0.
+		unsearchable string
+		role         string
+		// relative passes role as written, not joined to the root.
+		relative bool
 		shared   string
 		// spore is "" for this build, "none" or "old".
 		spore  string
@@ -69,6 +73,12 @@ func TestCoordinatorLaunchShimRole(t *testing.T) {
 		{name: "dangling coordinator dir", dangling: "bootstrap/coordinator", stderr: "bootstrap/coordinator is a dangling symlink"},
 		{name: "dangling bootstrap dir", dangling: "bootstrap", stderr: "bootstrap is a dangling symlink"},
 		{name: "dangling project file", dangling: own, stderr: "role.md is a dangling symlink"},
+		{name: "unsearchable coordinator dir", files: map[string]string{own: "PROJECT"}, unsearchable: "bootstrap/coordinator",
+			stderr: "bootstrap/coordinator cannot be searched"},
+		{name: "unsearchable bootstrap dir", files: map[string]string{own: "PROJECT"}, unsearchable: "bootstrap",
+			stderr: "bootstrap cannot be searched"},
+		{name: "relative own path, no file", role: own, relative: true, want: bundled, stderr: "bundled in spore"},
+		{name: "relative override", role: "brief.md", relative: true, files: map[string]string{"brief.md": "OVERRIDE"}, want: "OVERRIDE"},
 		{name: "no spore", spore: "none", stderr: "spore cannot print its bundled role"},
 		{name: "old spore", spore: "old", stderr: "spore cannot print its bundled role"},
 		{name: "no spore, project file", spore: "none", files: map[string]string{own: "PROJECT"}, want: "PROJECT"},
@@ -94,6 +104,16 @@ func TestCoordinatorLaunchShimRole(t *testing.T) {
 					if err := os.Symlink(filepath.Join(root, "nowhere"), p); err != nil {
 						t.Fatal(err)
 					}
+				}
+				if c.unsearchable != "" {
+					if os.Getuid() == 0 {
+						t.Skip("root searches any directory")
+					}
+					p := filepath.Join(root, c.unsearchable)
+					if err := os.Chmod(p, 0); err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = os.Chmod(p, 0o755) })
 				}
 				bin, argsFile := launchBin(t)
 				if err := os.Symlink(cat, filepath.Join(bin, "cat")); err != nil {
@@ -135,9 +155,11 @@ func TestCoordinatorLaunchShimRole(t *testing.T) {
 					"SPORE_COORDINATOR_PROVIDER=" + provider,
 					"SPORE_COORDINATOR_ROLE_SHARED=" + shared,
 				}
-				switch c.role {
-				case "unset":
-				case "":
+				switch {
+				case c.role == "unset":
+				case c.relative:
+					cmd.Env = append(cmd.Env, "SPORE_COORDINATOR_ROLE="+c.role)
+				case c.role == "":
 					cmd.Env = append(cmd.Env, "SPORE_COORDINATOR_ROLE="+filepath.Join(root, own))
 				default:
 					cmd.Env = append(cmd.Env, "SPORE_COORDINATOR_ROLE="+filepath.Join(root, c.role))

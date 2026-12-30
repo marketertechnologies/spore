@@ -274,9 +274,12 @@ func swapEnvCommands(target string, cfg CoordinatorConfig) [][]string {
 
 func respawnCommand(pane, root, agent, rolePath string, cfg CoordinatorConfig) ([]string, error) {
 	st := task.AgentSettings{Model: cfg.Model, Effort: task.NormalizeAgentEffort(cfg.Effort)}
-	cmd, err := coordinatorLaunchCommand(root, agent, rolePath, st)
+	cmd, notice, err := coordinatorLaunchCommand(root, agent, rolePath, st)
 	if err != nil {
 		return nil, err
+	}
+	if notice != "" {
+		warnRoleOnce("%s", notice)
 	}
 	return []string{"respawn-pane", "-k", "-t", pane, "-c", root, cmd}, nil
 }

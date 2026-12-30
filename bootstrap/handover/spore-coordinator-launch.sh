@@ -47,6 +47,9 @@ model="${SPORE_COORDINATOR_MODEL:-}"
 effort="${SPORE_COORDINATOR_EFFORT:-}"
 root="${SPORE_PROJECT_ROOT:-$PWD}"
 role="${SPORE_COORDINATOR_ROLE:-$root/bootstrap/coordinator/role.md}"
+if [[ "$role" != /* ]]; then
+  role="$root/$role"
+fi
 shared="${SPORE_COORDINATOR_ROLE_SHARED:-${XDG_CONFIG_HOME:-$HOME/.config}/spore/coordinator-role.md}"
 
 payload=""
@@ -58,17 +61,20 @@ role_body=""
 if [[ -f "$role" && -r "$role" ]]; then
   role_body=$(cat "$role") || role_body=""
 fi
-# A dangling symlink on the way to a role is broken, not absent.
-dangling=""
-for link in "$role" "${role%/role.md}" "${role%/coordinator/role.md}"; do
-  if [[ -L "$link" && ! -e "$link" ]]; then
-    dangling="$link"
+# A dangling symlink or a directory that cannot be searched on the way to
+# a role means broken, not absent.
+broken=""
+for part in "$role" "${role%/role.md}" "${role%/coordinator/role.md}"; do
+  if [[ -L "$part" && ! -e "$part" ]]; then
+    broken="$part is a dangling symlink"
+  elif [[ -d "$part" && ! -x "$part" ]]; then
+    broken="$part cannot be searched"
   fi
 done
 if [[ "$role_body" =~ [^[:space:]] ]]; then
   payload+=$role_body
-elif [[ -n "$dangling" ]]; then
-  echo "spore-coordinator-launch: $dangling is a dangling symlink; starting without a project role" >&2
+elif [[ -n "$broken" ]]; then
+  echo "spore-coordinator-launch: $broken; starting without a project role" >&2
 elif [[ "$role" == */bootstrap/coordinator/role.md && "${role%/bootstrap/coordinator/role.md}" -ef "$root" &&
   ! -e "$role" && ! -L "$role" ]]; then
   if bundled=$(spore coordinator role-brief 2>/dev/null) && [[ -n "$bundled" ]]; then

@@ -151,6 +151,22 @@ func TestCheckSoftCap(t *testing.T) {
 	}
 }
 
+func TestCheckBelowCapsBuildsNoRespawn(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "session.jsonl")
+	line := `{"type":"assistant","message":{"role":"assistant","content":[],"usage":{"input_tokens":50000,"output_tokens":1000}}}`
+	if err := os.WriteFile(f, []byte(line+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{SoftCap: 150000, StateDir: dir, Inbox: dir, Respawn: func() string {
+		t.Error("respawn command built below the caps")
+		return ""
+	}}
+	if result := Check(cfg, HookPayload{SessionID: "quiet", TranscriptPath: f}); result.ShouldFire {
+		t.Errorf("fired: %s", result.Message)
+	}
+}
+
 func TestCheckOk(t *testing.T) {
 	dir := t.TempDir()
 	transcriptDir := filepath.Join(dir, "transcript")
@@ -217,7 +233,7 @@ func TestAppendLedger(t *testing.T) {
 }
 
 func TestRespawnCommandUsesConfiguredLauncher(t *testing.T) {
-	cfg := Config{Respawn: `exec /opt/launch "$(cat 'role.md')"`}
+	cfg := Config{Respawn: func() string { return `exec /opt/launch "$(cat 'role.md')"` }}
 	got := cfg.RespawnCommand()
 	want := `tmux respawn-pane -k -t "$(tmux display-message -p '#S'):0" 'exec /opt/launch "$(cat '\''role.md'\'')"'`
 	if got != want {
