@@ -400,6 +400,56 @@ func TestNeedsYou(t *testing.T) {
 	h.pass()
 }
 
+func TestUnreadableRootDoesNotResendEscalations(t *testing.T) {
+	h := newHost(t)
+	root := filepath.Join(t.TempDir(), "repo")
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	events.NoteRoot("grocery", root)
+	h.done("grocery", "seed")
+	h.pass()
+	writeFile(t, filepath.Join(root, ".spore", "export", "state", "escalated-A-3"), "")
+	h.pass("grocery: needs you, export escalated")
+
+	rootFile := filepath.Join(h.state, "spore", "grocery", events.RootFile)
+	remove(t, rootFile)
+	if err := os.Mkdir(rootFile, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.run(); err == nil || !strings.Contains(err.Error(), "grocery: project root unreadable") {
+		t.Fatalf("err = %v", err)
+	}
+	h.expect()
+	remove(t, rootFile)
+	events.NoteRoot("grocery", root)
+	h.pass()
+
+	// The repo root is away for a pass.
+	if err := os.Rename(root, root+".away"); err != nil {
+		t.Fatal(err)
+	}
+	h.pass()
+	if err := os.Rename(root+".away", root); err != nil {
+		t.Fatal(err)
+	}
+	h.pass()
+}
+
+func TestOldEventsStillEndIncidents(t *testing.T) {
+	h := newHost(t)
+	h.pass()
+	h.done("grocery", "export")
+	h.pass("grocery: finished, export")
+
+	// The sender was off for longer than it keeps news: the restart is
+	// stale, the finish after it is not.
+	h.record("grocery", events.Event{Kind: events.TaskStart, Slug: "export", TS: time.Now().Add(-outboxMaxAge - time.Hour)})
+	h.record("grocery", events.Event{Kind: events.TaskDone, Slug: "old", TS: time.Now().Add(-outboxMaxAge - time.Hour)})
+	h.done("grocery", "export")
+	h.pass("grocery: finished, export")
+}
+
 func TestCoordinatorCrashClaimAndEventOnce(t *testing.T) {
 	h := newHost(t)
 	h.pass()

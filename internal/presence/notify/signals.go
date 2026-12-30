@@ -31,6 +31,9 @@ type stateSignals struct {
 	// history marks keys that predate the first run and are recorded
 	// without being sent.
 	history map[string]bool
+	// scanned holds the projects whose markers were listed: only
+	// their missing markers are known to be gone.
+	scanned map[string]bool
 }
 
 const (
@@ -43,7 +46,8 @@ const (
 )
 
 func newStateSignals() *stateSignals {
-	return &stateSignals{live: map[string]string{}, msgs: map[string]message{}, history: map[string]bool{}}
+	return &stateSignals{live: map[string]string{}, msgs: map[string]message{},
+		history: map[string]bool{}, scanned: map[string]bool{}}
 }
 
 func (s *stateSignals) known(key string) bool {
@@ -151,21 +155,35 @@ func limitReset(entries []fs.DirEntry, now time.Time) time.Time {
 	return reset
 }
 
-// markers reads the escalation markers of one project's role tasks.
+// markers reads the escalation markers of one project's role tasks. A
+// project whose root is unrecorded or absent is left unscanned.
 func (s *stateSignals) markers(project string, started time.Time) error {
-	root := events.ProjectRoot(project)
-	if root == "" {
+	path, err := events.Path(project)
+	if err != nil {
 		return nil
 	}
-	prefix := prefixEscalated + project + "/"
-	tasks, err := os.ReadDir(filepath.Join(root, task.RoleTaskRoot))
+	recorded, err := os.ReadFile(filepath.Join(filepath.Dir(path), events.RootFile))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		s.unknown = append(s.unknown, prefix)
+		return fmt.Errorf("%s: project root unreadable", clean(project))
+	}
+	root := strings.TrimSpace(string(recorded))
+	if root == "" {
+		return nil
+	}
+	if _, err := os.Stat(root); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("%s: project root unreadable", clean(project))
+	}
+	prefix := prefixEscalated + project + "/"
+	tasks, err := os.ReadDir(filepath.Join(root, task.RoleTaskRoot))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("%s: role tasks unreadable", clean(project))
 	}
+	s.scanned[project] = true
 	var errs []error
 	for _, t := range tasks {
 		slug := t.Name()

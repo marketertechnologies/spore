@@ -170,7 +170,6 @@ func (p *pass) readLedgers() []batch {
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
 			p.errs = append(p.errs, errors.New("state dir unreadable"))
-			p.state.unknown = append(p.state.unknown, prefixEscalated)
 		}
 		return nil
 	}
@@ -224,14 +223,16 @@ func (p *pass) readLedgers() []batch {
 // incidents it ends. Only the kind, slug and known fields are read,
 // never the free text.
 func (p *pass) event(project string, e events.Event) {
-	// Too old to be news: the sender was off or unconfigured.
-	if p.now.Sub(e.TS) > outboxMaxAge || (e.Slug == "" && e.Kind != events.CoordinatorCrash) {
+	if e.Slug == "" && e.Kind != events.CoordinatorCrash {
 		return
 	}
+	// Too old to be news (the sender was off or unconfigured), though
+	// it still ends earlier incidents.
+	stale := p.now.Sub(e.TS) > outboxMaxAge
 	id := project + "/" + e.Slug
 	finished := prefixFinished + id
 	queue := func(key, kind, text string) {
-		if _, ok := p.rec.Sent[key]; ok || p.rec.queued(key) || !p.cfg.Enabled(kind) {
+		if _, ok := p.rec.Sent[key]; ok || stale || p.rec.queued(key) || !p.cfg.Enabled(kind) {
 			return
 		}
 		p.rec.Outbox = append(p.rec.Outbox, message{Key: key, Kind: kind, Text: text, At: p.now})
@@ -272,7 +273,7 @@ func (p *pass) event(project string, e events.Event) {
 		key := prefixCrash + project
 		// The claim is written just before the event, so an event well
 		// after the sent claim is a later incident.
-		if held, ok := p.rec.Sent[key]; ok && held.ID != "" {
+		if held, ok := p.rec.Sent[key]; ok && !stale && held.ID != "" {
 			if nanos, err := strconv.ParseInt(held.ID, 10, 64); err == nil && e.TS.Sub(time.Unix(0, nanos)) > time.Minute {
 				delete(p.rec.Sent, key)
 			}
@@ -308,8 +309,9 @@ func (p *pass) release() {
 			continue
 		}
 		claimed := key == keyUsageLimit || strings.HasPrefix(key, prefixCrash)
-		marked := strings.HasPrefix(key, prefixEscalated) && held.ID != ""
-		if claimed || marked {
+		rest, marked := strings.CutPrefix(key, prefixEscalated)
+		project, _, _ := strings.Cut(rest, "/")
+		if claimed || (marked && held.ID != "" && p.state.scanned[project]) {
 			delete(p.rec.Sent, key)
 		}
 	}
