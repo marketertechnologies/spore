@@ -2,8 +2,9 @@
 # Login shell for the spore operator user.
 #
 # Three landing modes:
-#   spore-attach              Attach to the singleton coordinator if
-#                             alive. If the coordinator is missing,
+#   spore-attach              Attach to the coordinator if one is
+#                             alive; pick one when there are
+#                             several. If there is none,
 #                             fall back to a default pilot session
 #                             (so the SSH does not bounce) and print
 #                             how to start it. This is the primary

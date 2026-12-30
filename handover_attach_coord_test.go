@@ -231,7 +231,8 @@ func TestSporeAttachCoordProject(t *testing.T) {
 	}
 
 	for _, project := range []string{"nope", "ap", "app*", "pilot"} {
-		out, code := h.piped("spore-attach coord '" + project + "'")
+		// Unquoted: the script word-splits -c, so quotes would reach it.
+		out, code := h.piped("spore-attach coord " + project)
 		if code != 1 {
 			t.Errorf("%s: exit %d, want 1", project, code)
 		}
