@@ -274,6 +274,53 @@ func TestCollect(t *testing.T) {
 			speech: []string{"Nothing needs you.", "I could not read all the state of web.", "Running: fix in web, with a worker."},
 		},
 		{
+			name: "review held on the engineer check",
+			setup: func(h *host) {
+				root := h.project("web")
+				h.write(filepath.Join(root, "spore.toml"), "[fleet.roles.engineer]\ncheck = \"just check\"\n")
+				h.taskFile(root, "dark-mode", "active", task.LoopRole)
+				h.rounds(root, "dark-mode", 1)
+				h.sessions = []string{"spore-role/web/dark-mode/engineer"}
+			},
+			speech: []string{"Nothing needs you.", "Running: dark mode in web, waiting on the engineer check before first review round 1."},
+			check: func(t *testing.T, b Brief) {
+				if len(b.Running) != 1 || !b.Running[0].HeldOnCheck {
+					t.Errorf("running = %+v", b.Running)
+				}
+			},
+		},
+		{
+			name: "ticket keys of the configured tracker",
+			setup: func(h *host) {
+				root := h.project("web")
+				h.write(filepath.Join(root, "spore.toml"), "[matter.linear]\nteam = \"HK\"\n")
+				h.event("web", events.Event{Kind: events.TaskDone, Slug: "hk-761-drop-stale-error", TS: testNow.Add(-time.Hour)})
+			},
+			speech: []string{"Nothing needs you.", "Finished: drop stale error in web is done.", "Nothing is running."},
+		},
+		{
+			name: "projects that would sound alike",
+			setup: func(h *host) {
+				for _, p := range []string{"acme-web-api", "acme-web-api_nb"} {
+					h.must(os.RemoveAll(h.project(p)))
+				}
+			},
+			speech: []string{"Nothing needs you.", "I could not read all the state of acme web api and acme web api nb.", "Nothing is running."},
+		},
+		{
+			name: "crash record under a live session",
+			setup: func(h *host) {
+				root := h.project("web")
+				h.taskFile(root, "add-export", "active", "")
+				h.write(filepath.Join(h.state, "spore", "web", "fleet", "workers", "add-export.json"), `{"deaths":3}`)
+				h.taskFile(root, "dark-mode", "active", task.LoopRole)
+				h.rounds(root, "dark-mode", 1)
+				h.write(filepath.Join(root, ".spore", "dark-mode", "state", "respawn-capped-reviewer-A-r0"), "")
+				h.sessions = []string{"spore/web/add-export", "spore-role/web/dark-mode/reviewer-A"}
+			},
+			speech: []string{"Nothing needs you.", "Running: add export in web, with a worker; and dark mode in web, in first review round 1."},
+		},
+		{
 			name: "running with phase and round",
 			setup: func(h *host) {
 				root := h.project("web")
@@ -454,20 +501,45 @@ func TestProjectFilter(t *testing.T) {
 }
 
 func TestSpokenTaskNames(t *testing.T) {
-	for slug, want := range map[string]string{
-		"coordinator-inbox-past-the-wake-limit": "coordinator inbox past",
-		"tidy-the":                              "tidy the",
-		"hk-761-drop-stale-activation-error":    "drop stale activation error",
-		"mt3-9442-recipes-subcommand":           "recipes subcommand",
-		"fix-vitec-hk-1254":                     "fix vitec",
-		"bump-go-126":                           "bump go 126",
-		"fix-http-500-on-login":                 "fix http 500",
-		"rollout-phase-2":                       "rollout phase 2",
+	for _, c := range []struct{ slug, team, want string }{
+		{"coordinator-inbox-past-the-wake-limit", "", "coordinator inbox past"},
+		{"tidy-the", "", "tidy the"},
+		{"hk-761-drop-stale-activation-error", "hk", "drop stale activation error"},
+		{"mt3-9442-recipes-subcommand", "mt3", "recipes subcommand"},
+		{"fix-vitec-hk-1254", "hk", "fix vitec"},
+		{"fix-hk-761", "hk", "fix hk 761"},
+		{"follow-up-to-hk-761", "hk", "follow up to hk"},
+		{"hk-761-drop-stale-activation-error", "", "hk 761 drop stale"},
+		{"drop-2023-audit-rows", "hk", "drop 2023 audit rows"},
+		{"retry-on-http-429", "hk", "retry on http 429"},
+		{"bump-node-to-22", "", "bump node to 22"},
 	} {
-		b := Brief{scoped: true}
-		if got := b.where(slug, ""); got != want {
-			t.Errorf("%s = %q, want %q", slug, got, want)
+		b := Brief{scoped: true, teams: map[string]string{"web": c.team}}
+		if got := b.where(c.slug, "web"); got != c.want {
+			t.Errorf("%s (team %q) = %q, want %q", c.slug, c.team, got, c.want)
 		}
+	}
+}
+
+func TestProjectFilterReportsDamagedLimitState(t *testing.T) {
+	h := newHost(t)
+	h.project("web")
+	h.project("other")
+	h.alert("usage-limit")
+	h.write(filepath.Join(h.state, "spore", "coordinator", "other", "limit-resume.json"), "{")
+	o := h.options()
+	o.Project = "web"
+	want := "Needs you. The usage limit is reached, with no reset time known.\n" +
+		"I could not read all the state of other.\nNothing else is running.\n1 project is quiet."
+	if b := h.collect(o); b.Speech != want {
+		t.Errorf("speech:\n%s\nwant:\n%s", b.Speech, want)
+	}
+}
+
+func TestTally(t *testing.T) {
+	got := tally([]Finish{{Outcome: OutcomeDone}, {Outcome: OutcomeClosedUnmerged}, {Outcome: OutcomeReady}, {Outcome: OutcomeDone}})
+	if want := "2 done, 1 ready for review, 1 closed with unmerged commits"; got != want {
+		t.Errorf("tally = %q, want %q", got, want)
 	}
 }
 
@@ -588,6 +660,8 @@ func TestSpokenTime(t *testing.T) {
 		{at(5, 9, 5), "9:05 in the morning"},
 		{at(5, 19, 0), "7 in the evening"},
 		{at(5, 23, 30), "11:30 at night"},
+		{at(6, 0, 0), "midnight"},
+		{at(7, 0, 0), "midnight on Thursday"},
 		{at(6, 1, 0), "1 at night tomorrow"},
 		{at(4, 23, 0), "11 at night yesterday"},
 		{at(8, 8, 0), "8 in the morning on Friday"},

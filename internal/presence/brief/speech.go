@@ -2,8 +2,8 @@ package brief
 
 import (
 	"fmt"
-	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -69,15 +69,17 @@ func say(b *Brief, c caps) (string, LeftOut) {
 		out = append(out, "Nothing needs you.")
 	}
 
-	var projects []string
+	var seen, projects []string
 	for _, u := range b.Unreadable {
-		if p := words(u.Project, projectWords); !slices.Contains(projects, p) {
-			projects = append(projects, p)
+		if !slices.Contains(seen, u.Project) {
+			seen = append(seen, u.Project)
+			projects = append(projects, b.spokenProject(u.Project))
 		}
 	}
 	switch {
 	case b.unknown != "":
-		out = append(out, "I know of no project called "+words(b.unknown, projectWords)+".")
+		// Whole: a cut name could be that of a real project.
+		out = append(out, "I know of no project called "+words(b.unknown, len(b.unknown))+".")
 		return strings.Join(out, "\n"), left
 	case len(projects) > 0:
 		named := first(projects, c.unreadable)
@@ -88,7 +90,7 @@ func say(b *Brief, c caps) (string, LeftOut) {
 	if n := len(b.Finished); n > 0 {
 		if c.finished == 0 {
 			left.Finished = n
-			out = append(out, count(n, "task", "tasks")+" finished.")
+			out = append(out, "Finished: "+tally(b.Finished)+".")
 		} else {
 			var items []string
 			for _, f := range first(b.Finished, c.finished) {
@@ -163,7 +165,7 @@ func (b *Brief) needSentence(n Need) string {
 	}
 	switch {
 	case n.Role == RoleCoordinator:
-		return "the coordinator for " + words(n.Project, projectWords) + " keeps crashing"
+		return "the coordinator for " + b.spokenProject(n.Project) + " keeps crashing"
 	case strings.HasPrefix(n.Role, "reviewer"):
 		return "the reviewer on " + b.where(n.Task, n.Project) + " keeps crashing"
 	}
@@ -182,6 +184,9 @@ func stage(r Run) string {
 	case fleet.PhaseEngineerInitial:
 		return "engineer on the first pass"
 	case fleet.PhaseReviewA, fleet.PhaseReviewB:
+		if r.HeldOnCheck {
+			return fmt.Sprintf("waiting on the engineer check before %s round %d", review, r.ReviewerRound)
+		}
 		return fmt.Sprintf("in %s round %d", review, r.ReviewerRound)
 	case fleet.PhaseEngineerReviseA, fleet.PhaseEngineerReviseB:
 		return fmt.Sprintf("revising after %s round %d", review, r.ReviewerRound)
@@ -190,24 +195,59 @@ func stage(r Run) string {
 }
 
 func (b *Brief) where(slug, project string) string {
-	name := words(withoutTicket(slug), taskWords)
+	name := words(withoutTicket(slug, b.teams[project]), taskWords)
 	if b.scoped {
 		return name
 	}
-	return name + " in " + words(project, projectWords)
+	return name + " in " + b.spokenProject(project)
 }
 
-// ticketKey matches a tracker key such as "hk-1254" or "mt3-9442" that
-// opens or closes a slug.
-var ticketKey = regexp.MustCompile(`^[a-z][a-z0-9]{1,4}-[0-9]{2,}-|-[a-z][a-z0-9]{1,4}-[0-9]{2,}$`)
-
-// withoutTicket drops ticket keys, which are ids. A key stays when
-// under two words would be left: "bump-go-126" is not a ticket.
-func withoutTicket(slug string) string {
-	if rest := ticketKey.ReplaceAllString(slug, ""); len(splitWords(rest)) >= 2 {
-		return rest
+// spokenNames cuts each project name to projectWords, and keeps it
+// whole where two projects would then sound alike.
+func spokenNames(names []string) map[string]string {
+	alike := map[string]int{}
+	for _, n := range names {
+		alike[words(n, projectWords)]++
 	}
-	return slug
+	out := map[string]string{}
+	for _, n := range names {
+		out[n] = words(n, projectWords)
+		if alike[out[n]] > 1 {
+			out[n] = words(n, len(n))
+		}
+	}
+	return out
+}
+
+func (b *Brief) spokenProject(name string) string {
+	if s := b.spoken[name]; s != "" {
+		return s
+	}
+	return words(name, projectWords)
+}
+
+// withoutTicket drops the tracker's ticket keys ("hk-1254"), which are
+// ids. They stay when what remains would be one word or end on a
+// filler.
+func withoutTicket(slug, team string) string {
+	if team == "" {
+		return slug
+	}
+	f := splitWords(slug)
+	var rest []string
+	for i := 0; i < len(f); i++ {
+		if f[i] == team && i+1 < len(f) {
+			if _, err := strconv.Atoi(f[i+1]); err == nil {
+				i++
+				continue
+			}
+		}
+		rest = append(rest, f[i])
+	}
+	if len(rest) < 2 || slices.Contains(fillers, rest[len(rest)-1]) {
+		return slug
+	}
+	return strings.Join(rest, "-")
 }
 
 // fillers are the words a shortened name must not end on.
@@ -250,11 +290,25 @@ func list(items []string, more int, sep string) string {
 	return strings.Join(items, sep)
 }
 
-func count(n int, one, many string) string {
-	if n == 1 {
-		return "1 " + one
+// tally counts the finishes by outcome.
+func tally(finished []Finish) string {
+	var parts []string
+	for _, o := range []struct{ outcome, what string }{
+		{OutcomeDone, "done"},
+		{OutcomeReady, "ready for review"},
+		{OutcomeClosedUnmerged, "closed with unmerged commits"},
+	} {
+		n := 0
+		for _, f := range finished {
+			if f.Outcome == o.outcome {
+				n++
+			}
+		}
+		if n > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", n, o.what))
+		}
 	}
-	return fmt.Sprintf("%d %s", n, many)
+	return list(parts, 0, ", ")
 }
 
 func capitalize(s string) string {
@@ -291,7 +345,8 @@ func spokenTime(t, now time.Time) string {
 		return time.Date(y, mon, d, 0, 0, 0, 0, time.UTC)
 	}
 	switch days := int(day(t).Sub(day(now)) / (24 * time.Hour)); {
-	case days == 0:
+	// "midnight tomorrow" would be heard as the end of tomorrow.
+	case days == 0, days == 1 && h == 0 && m == 0:
 		return clock
 	case days == 1:
 		return clock + " tomorrow"

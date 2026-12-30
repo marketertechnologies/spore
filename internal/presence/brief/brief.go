@@ -17,6 +17,7 @@ import (
 	"github.com/versality/spore/internal/events"
 	"github.com/versality/spore/internal/fleet"
 	"github.com/versality/spore/internal/hooks"
+	"github.com/versality/spore/internal/matter"
 	"github.com/versality/spore/internal/task"
 	"github.com/versality/spore/internal/task/frontmatter"
 )
@@ -87,6 +88,10 @@ type Brief struct {
 	projects int
 	// unknown is the Options.Project that names no project.
 	unknown string
+	// spoken holds the name read out for each project, teams its
+	// tracker's team key.
+	spoken map[string]string
+	teams  map[string]string
 }
 
 // Need is one thing only the operator can clear. Login and usage limit
@@ -117,6 +122,9 @@ type Run struct {
 	Phase         string `json:"phase,omitempty"`
 	Reviewer      string `json:"reviewer,omitempty"`
 	ReviewerRound int    `json:"reviewer_round,omitempty"`
+	// HeldOnCheck is set in a review phase whose reviewer waits for
+	// the engineer check.
+	HeldOnCheck bool `json:"held_on_check,omitempty"`
 }
 
 // Unreadable is a project whose state is missing or damaged, so what
@@ -160,6 +168,7 @@ func Collect(o Options) (Brief, error) {
 		Running:     []Run{},
 		Unreadable:  []Unreadable{},
 		scoped:      o.Project != "",
+		teams:       map[string]string{},
 	}
 
 	sessions, err := o.Sessions()
@@ -175,6 +184,8 @@ func Collect(o Options) (Brief, error) {
 		return Brief{}, err
 	}
 	limits := readLimits(names)
+	b.spoken = spokenNames(names)
+	all := names
 
 	switch {
 	case o.Project == "":
@@ -191,6 +202,13 @@ func Collect(o Options) (Brief, error) {
 			c.unreadable(ReasonLimitState)
 		}
 		c.collect()
+	}
+	// The usage limit is the host's: damaged resume state counts
+	// whichever project was asked about.
+	for _, name := range all {
+		if limits.bad[name] && !slices.Contains(names, name) {
+			b.Unreadable = append(b.Unreadable, Unreadable{Project: name, Reason: ReasonLimitState})
+		}
 	}
 	hostNeeds(&b, claims, limits, o.Now)
 
@@ -347,6 +365,7 @@ func (c *collector) collect() {
 	case !isDir(root):
 		c.unreadable(ReasonMissing)
 	default:
+		c.b.teams[c.name] = trackerTeam(root)
 		tasks = c.tasks(root)
 	}
 	c.running(tasks)
@@ -356,6 +375,25 @@ func (c *collector) collect() {
 	if quiet && (c.b.SessionsKnown || len(tasks) == 0) {
 		c.b.QuietProjects++
 	}
+}
+
+// trackerTeam is the team key of the project's Linear tracker, lower
+// case, or "" when it declares none.
+func trackerTeam(root string) string {
+	raw, err := os.ReadFile(filepath.Join(root, "spore.toml"))
+	if err != nil {
+		return ""
+	}
+	configs, err := matter.LoadFromString(string(raw))
+	if err != nil {
+		return ""
+	}
+	for _, cfg := range configs {
+		if cfg.Name == "linear" {
+			return strings.ToLower(cfg.Option("team", ""))
+		}
+	}
+	return ""
 }
 
 // history reads the ledger for what finished inside the window.
@@ -427,7 +465,9 @@ func (c *collector) tasks(root string) map[string]*taskState {
 		if err != nil {
 			c.unreadable(ReasonWorkerState)
 		}
-		if looped {
+		// A live session is a restart by hand the record has not caught
+		// up with.
+		if looped && !slices.Contains(c.sessions, "spore/"+c.name+"/"+m.Slug) && !slices.Contains(c.sessions, m.Session) {
 			c.need(t, KindCrashLoop, RoleWorker)
 		}
 	}
@@ -458,7 +498,9 @@ func (c *collector) roleTask(root string, t *taskState) {
 		c.unreadable(ReasonRoleState)
 	}
 	for _, role := range capped {
-		c.need(t, KindCrashLoop, role)
+		if !slices.Contains(c.sessions, "spore-role/"+c.name+"/"+slug+"/"+role) {
+			c.need(t, KindCrashLoop, role)
+		}
 	}
 }
 
@@ -513,6 +555,7 @@ func (c *collector) running(tasks map[string]*taskState) {
 				r.Phase = string(t.snap.Phase)
 				r.Reviewer = string(t.snap.CurrentReviewer)
 				r.ReviewerRound = t.snap.ReviewerRound
+				r.HeldOnCheck = t.snap.Check == task.CheckPending
 				if t.snap.Phase == fleet.PhaseReviewA || t.snap.Phase == fleet.PhaseReviewB {
 					r.ReviewerRound++
 				}
