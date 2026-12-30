@@ -190,7 +190,6 @@ func Reconcile(cfg Config) (Result, error) {
 	if coordinatorWarning != "" {
 		res.warn(coordinatorWarning)
 	}
-	wakeStuckInboxes(cfg.ProjectRoot, sessions, &res)
 	res.Warnings = append(res.Warnings, noticeBadTasks(cfg.ProjectRoot, badTasks)...)
 
 	// Reap first so freed slots count toward the cap on spawn.
@@ -230,6 +229,10 @@ func Reconcile(cfg Config) (Result, error) {
 			res.Reaped = append(res.Reaped, slug)
 		}
 	}
+
+	// After the reap: a session it just killed is not woken, and its
+	// name would prefix-match a longer one in a tmux target.
+	wakeStuckInboxes(cfg.ProjectRoot, unreaped(cfg.ProjectRoot, sessions, res.Reaped), &res)
 
 	// Stable iteration: sort by matter_sort_order ascending (lower
 	// spawns first; tasks without a stamp sort after stamped ones), then
@@ -413,6 +416,18 @@ func runningRoleLoops(projectRoot string) (map[string]bool, error) {
 func roleLoopDone(projectRoot, slug string) bool {
 	snap, err := DeriveSnapshot(projectRoot, slug)
 	return err == nil && snap.Phase == PhaseDone
+}
+
+// unreaped drops the worker sessions of the reaped slugs.
+func unreaped(projectRoot string, sessions, reaped []string) []string {
+	project, err := task.ProjectName(projectRoot)
+	if err != nil {
+		return sessions
+	}
+	return slices.DeleteFunc(slices.Clone(sessions), func(s string) bool {
+		slug, ok := strings.CutPrefix(s, "spore/"+project+"/")
+		return ok && slices.Contains(reaped, slug)
+	})
 }
 
 // stopped re-reads the kill switch before each spawn, so a pass

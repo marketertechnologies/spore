@@ -58,6 +58,7 @@ type paneState struct {
 var (
 	inboxWakeCapture = capturePaneStyled
 	inboxWakeState   = tmuxPaneState
+	inboxWakeSubmit  = submitTypedWake
 )
 
 type inboxWakeRecord struct {
@@ -70,7 +71,8 @@ type inboxWakeRecord struct {
 
 // wakeStuckInboxes types one wake line into each coordinator or worker
 // pane of the project that has undelivered inbox messages while it
-// sits idle at an empty input box. Role panes have no inbox and
+// sits idle at an empty input box, or submits the line an earlier pass
+// typed there and could not. Role panes have no inbox and
 // spore/pilot/ sessions belong to the operator.
 func wakeStuckInboxes(projectRoot string, sessions []string, res *Result) {
 	project, err := task.ProjectName(projectRoot)
@@ -139,7 +141,8 @@ func wakeStuckInbox(projectRoot, session, slug string, res *Result) error {
 		return nil
 	}
 
-	if stoppedByAccount(session, state.Started) || !paneIdle(session) || stopped(res) {
+	unsent, idle := paneIdle(session)
+	if !idle || stoppedByAccount(session, state.Started) || stopped(res) {
 		return nil
 	}
 	prev := rec
@@ -153,8 +156,13 @@ func wakeStuckInbox(projectRoot, session, slug string, res *Result) error {
 	if err := saveInboxWake(path, rec); err != nil {
 		return err
 	}
-	delivered, err := resumeSend(session, inboxWakeMessage)
-	detail := "typed a wake line"
+	send, detail := resumeSend, "typed a wake line"
+	if unsent {
+		// An earlier send left the line in the box: typing again
+		// would double it.
+		send, detail = inboxWakeSubmit, "submitted the typed wake line"
+	}
+	delivered, err := send(session, inboxWakeMessage)
 	switch {
 	case err != nil:
 		detail = "wake failed: " + err.Error()
@@ -241,25 +249,26 @@ func stoppedByAccount(session string, started time.Time) bool {
 	return false
 }
 
-// paneIdle reports whether session sits at an empty input box with no
-// turn running, no menu, and no usage-limit or login banner, on two
-// captures that agree above the box.
-func paneIdle(session string) bool {
-	first, ok := idleTranscript(session)
+// paneIdle reports whether session sits at its input box with no turn
+// running, no menu, and no usage-limit or login banner, on two captures
+// that agree. The box is empty, or (unsent) holds only a wake line that
+// was never submitted.
+func paneIdle(session string) (unsent, ok bool) {
+	first, unsent, ok := idleTranscript(session)
 	if !ok {
-		return false
+		return false, false
 	}
 	resumeSleep(inboxIdleSettle)
-	second, ok := idleTranscript(session)
-	return ok && first == second
+	second, again, ok := idleTranscript(session)
+	return unsent, ok && first == second && unsent == again
 }
 
 // idleTranscript returns the transcript above the input box of an idle
 // pane.
-func idleTranscript(session string) (string, bool) {
+func idleTranscript(session string) (above string, unsent, ok bool) {
 	styled, err := inboxWakeCapture(session)
 	if err != nil {
-		return "", false
+		return "", false, false
 	}
 	lines := parseStyled(styled)
 	plain := make([]string, len(lines))
@@ -268,26 +277,46 @@ func idleTranscript(session string) (string, bool) {
 	}
 	screen := strings.Join(plain, "\n")
 	prompt := lastPromptLine(plain)
-	if prompt < 1 || menuOnScreen(screen) || !isRuleLine(plain[prompt-1]) {
-		return "", false
+	if prompt < 1 || menuOnScreen(screen) || !isBoxTop(plain[prompt-1]) {
+		return "", false, false
 	}
-	// The box must be closed by its lower rule and hold no typed text.
+	// The box must be closed by its lower rule.
 	end := prompt
 	for ; end < len(plain) && !isRuleLine(plain[end]); end++ {
 	}
-	if end == len(plain) || !boxEmpty(lines[prompt:end]) {
-		return "", false
+	if end == len(plain) {
+		return "", false, false
+	}
+	if !boxEmpty(lines[prompt:end]) {
+		if !boxHoldsWake(plain[prompt:end]) {
+			return "", false, false
+		}
+		unsent = true
 	}
 	for _, l := range plain[end+1:] {
 		if strings.Contains(l, "to interrupt") {
-			return "", false
+			return "", false, false
 		}
 	}
-	above := transcriptPart(screen)
+	above = strings.Join(plain[:prompt-1], "\n")
 	if accountBanner(above) {
-		return "", false
+		return "", false, false
 	}
-	return above, true
+	return above, unsent, true
+}
+
+// isBoxTop reports whether line is the input box's upper rule. A named
+// session (/rename, --name) has its name in it, followed by a space and
+// one rule character; a long name leaves no rule to its left.
+func isBoxTop(line string) bool {
+	return isRuleLine(line) || strings.HasSuffix(strings.TrimRight(line, " "), " \u2500")
+}
+
+// boxHoldsWake reports whether the input box lines, prompt glyph first,
+// hold the wake line and nothing else, however it wrapped.
+func boxHoldsWake(box []string) bool {
+	squash := func(s string) string { return strings.Join(strings.Fields(s), "") }
+	return squash(strings.Join(box, "")) == squash(string(inputPromptRune)+inboxWakeMessage)
 }
 
 // accountBanner reports whether the last turn ended on a usage limit or

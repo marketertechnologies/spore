@@ -36,12 +36,17 @@ const doneAbove = "❯ fix the tests\n\n● Done.\n\n✻ Worked for 2s"
 
 var stuckIdle = boxScreen(doneAbove, boxBlank, idleFooter)
 
+// boxUnsent is the wake line typed but not submitted, wrapped as the
+// TUI wraps it.
+var boxUnsent = "\x1b[39m❯\u00a0" + strings.Replace(inboxWakeMessage, " Handle what is ", " Handle what is\n  ", 1) + "\x1b[7m \x1b[0m"
+
 type wakeStub struct {
-	screens map[string][]string // successive captures; the last repeats
-	state   map[string]paneState
-	sent    []string
-	sendErr error
-	now     time.Time
+	screens   map[string][]string // successive captures; the last repeats
+	state     map[string]paneState
+	sent      []string
+	submitted []string
+	sendErr   error
+	now       time.Time
 }
 
 const (
@@ -59,7 +64,9 @@ func wakeFixture(t *testing.T) (root string, s *wakeStub) {
 	t.Setenv("SPORE_FLEET_FLAG", flag)
 	s = &wakeStub{screens: map[string][]string{}, state: map[string]paneState{}, now: time.Now()}
 	prevC, prevS, prevSend, prevSleep, prevNow, prevFailed := inboxWakeCapture, inboxWakeState, resumeSend, resumeSleep, nowFunc, resumeFailed
+	prevSubmit := inboxWakeSubmit
 	t.Cleanup(func() {
+		inboxWakeSubmit = prevSubmit
 		inboxWakeCapture, inboxWakeState, resumeSend, resumeSleep, nowFunc, resumeFailed = prevC, prevS, prevSend, prevSleep, prevNow, prevFailed
 	})
 	inboxWakeCapture = func(session string) (string, error) {
@@ -79,6 +86,10 @@ func wakeFixture(t *testing.T) (root string, s *wakeStub) {
 		}
 		s.sent = append(s.sent, session)
 		return s.sendErr == nil, s.sendErr
+	}
+	inboxWakeSubmit = func(session, _ string) (bool, error) {
+		s.submitted = append(s.submitted, session)
+		return true, nil
 	}
 	resumeSleep = func(time.Duration) {}
 	nowFunc = func() time.Time { return s.now }
@@ -177,6 +188,24 @@ func TestInboxWake_GhostTextIsAnEmptyBox(t *testing.T) {
 
 // The wake limit's banner is not required, and a reply that talks
 // about limits is not a usage-limit banner.
+// A named session draws its name into the box's upper rule.
+func TestInboxWake_NamedSessionBox(t *testing.T) {
+	for name, top := range map[string]string{
+		"short name": "───────────────────── inbox-check ─",
+		"long name":  " a-very-long-session-name-that-will-not-fit-inside-a-sixt… ─",
+	} {
+		t.Run(name, func(t *testing.T) {
+			root, s := wakeFixture(t)
+			s.screens[coordSession] = []string{doneAbove + "\n\n" + top + "\n" + boxBlank + "\n" + boxRule + "\n" + idleFooter}
+			writeAged(t, inboxOf(t, root, coordSession), "001.json", s.now.Add(-2*time.Minute))
+			s.pass(t, root, coordSession)
+			if len(s.sent) != 1 {
+				t.Errorf("sent %v", s.sent)
+			}
+		})
+	}
+}
+
 func TestInboxWake_ProseAboutLimitsDoesNotBlock(t *testing.T) {
 	root, s := wakeFixture(t)
 	s.screens[coordSession] = []string{boxScreen("● The usage limit resets at 3pm; the workers resume then.\n\n"+
@@ -204,6 +233,8 @@ func TestInboxWake_NeverTypes(t *testing.T) {
 		"cursor at home":        {boxScreen(doneAbove, boxCursorHome, idleFooter)},
 		"one typed char":        {boxScreen(doneAbove, boxOneChar, idleFooter)},
 		"second line typed":     {boxScreen(doneAbove, boxBlank+"\n  more", idleFooter)},
+		"typed after wake line": {boxScreen(doneAbove, boxUnsent+" and", idleFooter)},
+		"unsent line, mid-turn": {boxScreen(doneAbove, boxUnsent, busyFooter)},
 		"usage limit banner":    {banner("You've hit your limit · resets 1am (UTC)")},
 		"wrapped limit banner":  {banner("You've hit your limit ·\n     resets 1am (UTC)")},
 		"login error":           {banner("Please run /login · API Error: 401")},
@@ -216,8 +247,8 @@ func TestInboxWake_NeverTypes(t *testing.T) {
 			s.screens[coordSession] = screens
 			writeAged(t, inboxOf(t, root, coordSession), "001.json", s.now.Add(-2*time.Minute))
 			s.pass(t, root, coordSession)
-			if len(s.sent) != 0 || len(wakeEvents(t)) != 0 {
-				t.Errorf("sent %v", s.sent)
+			if len(s.sent)+len(s.submitted) != 0 || len(wakeEvents(t)) != 0 {
+				t.Errorf("sent %v submitted %v", s.sent, s.submitted)
 			}
 		})
 	}
@@ -382,6 +413,37 @@ func TestInboxWake_SendFailureIsRecordedAndRateLimited(t *testing.T) {
 	}
 }
 
+// A wake whose Enter never landed leaves the line in the box: the next
+// one presses Enter instead of typing it again.
+func TestInboxWake_UnsentLineIsSubmitted(t *testing.T) {
+	root, s := wakeFixture(t)
+	s.sendErr = errors.New("not submitted")
+	s.screens[coordSession] = []string{stuckIdle}
+	writeAged(t, inboxOf(t, root, coordSession), "001.json", s.now.Add(-2*time.Minute))
+	s.pass(t, root, coordSession)
+
+	s.sendErr = nil
+	s.screens[coordSession] = []string{boxScreen(doneAbove, boxUnsent, idleFooter)}
+	s.pass(t, root, coordSession)
+	if len(s.submitted) != 0 {
+		t.Fatalf("submitted inside the rate limit: %v", s.submitted)
+	}
+	s.now = s.now.Add(inboxWakeEvery)
+	s.pass(t, root, coordSession)
+	if len(s.sent) != 1 || len(s.submitted) != 1 {
+		t.Fatalf("sent %v submitted %v, want one of each", s.sent, s.submitted)
+	}
+	if ev := wakeEvents(t); len(ev) != 2 || ev[1].Detail != "submitted the typed wake line" || ev[1].Fields["attempt"] != "2" {
+		t.Errorf("events %+v", ev)
+	}
+}
+
+// idleNow is paneIdle for a pane with an empty box.
+func idleNow(session string) bool {
+	unsent, ok := paneIdle(session)
+	return ok && !unsent
+}
+
 // drainStop runs the watch-inbox Stop hook and returns what it printed.
 func drainStop(t *testing.T, inbox string) string {
 	t.Helper()
@@ -471,7 +533,7 @@ func TestInboxWake_RealPane(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = exec.Command("tmux", "-L", testTmuxSocket, "kill-session", "-t", session).Run() })
 	deadline := time.Now().Add(5 * time.Second)
-	for !paneIdle(session) {
+	for !idleNow(session) {
 		if time.Now().After(deadline) {
 			screen, _ := capturePaneStyled(session)
 			t.Fatalf("pane never idle:\n%q", screen)
