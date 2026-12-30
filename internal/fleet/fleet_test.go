@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/versality/spore/internal/matter"
 	"github.com/versality/spore/internal/task"
@@ -315,6 +316,50 @@ func TestReconcileWarnsOnUnknownLoop(t *testing.T) {
 	}
 	if w := r.Warnings[0]; !strings.Contains(w, "typo") || !strings.Contains(w, `"roel"`) {
 		t.Errorf("warning %q should name slug typo and value \"roel\"", w)
+	}
+}
+
+// TestReconcileDoesNotWakeReapedWorker pins that a worker the pass
+// reaps gets no inbox wake, while a kept one does.
+func TestReconcileDoesNotWakeReapedWorker(t *testing.T) {
+	requireToolchain(t)
+
+	dirs := newTestDirs(t)
+	gitInit(t, dirs.project)
+	mustEnable(t)
+	t.Setenv("SPORE_COORDINATOR_STATE_DIR", t.TempDir())
+	t.Setenv("SPORE_AGENT_BINARY", "sleep 30")
+	t.Cleanup(func() { killSporeSessions(dirs.project) })
+
+	prevC, prevS, prevSend, prevSleep := inboxWakeCapture, inboxWakeState, resumeSend, resumeSleep
+	t.Cleanup(func() { inboxWakeCapture, inboxWakeState, resumeSend, resumeSleep = prevC, prevS, prevSend, prevSleep })
+	var sent []string
+	inboxWakeCapture = func(string) (string, error) { return stuckIdle, nil }
+	inboxWakeState = func(string) (paneState, bool) { return paneState{}, true }
+	resumeSend = func(session, _ string) (bool, error) {
+		sent = append(sent, session)
+		return true, nil
+	}
+	resumeSleep = func(time.Duration) {}
+
+	prefix := "spore/" + filepath.Base(dirs.project) + "/"
+	for slug, status := range map[string]string{"gone": "done", "kept": "paused"} {
+		writeTask(t, dirs.tasks, slug, status)
+		inbox, err := task.InboxDirForProject(dirs.project, slug)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeAged(t, inbox, "001.json", time.Now().Add(-2*time.Minute))
+		if out, err := exec.Command("tmux", "-L", testTmuxSocket, "new-session", "-d", "-s", prefix+slug, "sleep 30").CombinedOutput(); err != nil {
+			t.Fatalf("tmux new-session: %v: %s", err, out)
+		}
+	}
+
+	if _, err := Reconcile(Config{TasksDir: dirs.tasks, ProjectRoot: dirs.project, MaxWorkers: 3}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if want := []string{prefix + "kept"}; !equalSlices(sent, want) {
+		t.Errorf("woken %v, want %v", sent, want)
 	}
 }
 

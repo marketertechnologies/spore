@@ -382,6 +382,23 @@ func sendWakeVerified(session, msg string) (bool, error) {
 		return false, fmt.Errorf("tmux send-keys text: %w", err)
 	}
 	time.Sleep(wakePasteSettle)
+	return submitWake(session, msg, echoed)
+}
+
+// submitTypedWake presses Enter on a msg an earlier send left in the
+// input box, verified the same way. (false, nil) means nothing was
+// pressed.
+func submitTypedWake(session, msg string) (bool, error) {
+	pane, err := capturePane(session)
+	if err != nil {
+		return false, nil
+	}
+	return submitWake(session, msg, echoCount(pane, msg))
+}
+
+// submitWake presses Enter on msg sitting in session's input box, with
+// one retry. before is echoCount from ahead of the send.
+func submitWake(session, msg string, before int) (bool, error) {
 	for range 2 {
 		if pane, err := capturePane(session); err == nil && menuBlocksEnter(pane, msg) {
 			return false, fmt.Errorf("a selection menu opened in %s before enter; not pressing it", session)
@@ -394,7 +411,7 @@ func sendWakeVerified(session, msg string) (bool, error) {
 		if err != nil {
 			return false, fmt.Errorf("tmux capture-pane: %w", err)
 		}
-		if wakeSubmitted(pane, msg) || wakeLandedBeforeMenu(pane, msg, echoed) {
+		if wakeSubmitted(pane, msg) || wakeLandedBeforeMenu(pane, msg, before) {
 			return true, nil
 		}
 	}
