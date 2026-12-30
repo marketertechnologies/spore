@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>spore talk</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<main>
+<noscript>This page needs JavaScript.</noscript>
+
+<form id="login" hidden>
+<label for="token">Token from talk.toml</label>
+<input id="token" type="password" autocomplete="current-password" autocapitalize="off" spellcheck="false">
+<button type="submit">Log in</button>
+<p id="login-error" class="error" role="alert"></p>
+</form>
+
+<section id="talk" hidden>
+<header>
+<label class="project">Project <select id="project"></select></label>
+<label id="speak-label"><input type="checkbox" id="speak"> Read replies aloud</label>
+</header>
+<ol id="history" aria-live="polite"></ol>
+<form id="compose">
+<label for="text">Message (check it, then send)</label>
+<textarea id="text" rows="3"></textarea>
+<p id="heard" class="hint" hidden></p>
+<div class="buttons">
+<button type="button" id="ptt" hidden>Hold to talk</button>
+<button type="submit" id="send">Send</button>
+</div>
+<p id="status" class="hint" role="status"></p>
+</form>
+</section>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

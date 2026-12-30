@@ -1,0 +1,98 @@
+:root {
+  color-scheme: light dark;
+  font: 16px/1.4 system-ui, sans-serif;
+}
+* {
+  box-sizing: border-box;
+}
+[hidden] {
+  display: none !important;
+}
+body {
+  margin: 0;
+  padding: 0.75rem env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+main {
+  max-width: 40rem;
+  margin: 0 auto;
+  padding: 0 0.75rem;
+}
+#login {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+  align-items: center;
+  justify-content: space-between;
+}
+.project {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  min-width: 0;
+}
+select,
+input,
+textarea,
+button {
+  font: inherit;
+}
+select {
+  min-width: 0;
+  max-width: 14rem;
+  padding: 0.25rem;
+}
+input[type="password"],
+textarea {
+  width: 100%;
+  padding: 0.5rem;
+}
+button {
+  min-height: 3rem;
+  padding: 0.5rem 1rem;
+}
+.buttons {
+  display: flex;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+}
+.buttons button {
+  flex: 1;
+}
+#ptt {
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+#ptt.live {
+  outline: 3px solid #d33;
+}
+#history {
+  list-style: none;
+  padding: 0;
+}
+#history li {
+  border-top: 1px solid #8886;
+  padding: 0.5rem 0;
+}
+#history p {
+  margin: 0.25rem 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.reply {
+  border-left: 3px solid #48a;
+  padding-left: 0.5rem;
+}
+.hint {
+  opacity: 0.75;
+  font-size: 0.875rem;
+}
+.error {
+  color: #d33;
+}
