@@ -53,7 +53,10 @@ func TestLoadCoordinatorConfigTokenCaps(t *testing.T) {
 		root := t.TempDir()
 		writeSporeTOML(t, root, "[coordinator]\nmodel = \"opus\"\ntoken_force = -1\n")
 		cfg, err := LoadCoordinatorConfig(root)
-		if err == nil || !strings.Contains(err.Error(), `token_force = "-1" ignored`) {
+		if err != nil {
+			t.Fatalf("a bad cap must not fail the load: %v", err)
+		}
+		if _, err := cfg.ResolveTokenCaps(); err == nil || !strings.Contains(err.Error(), `token_force = "-1" ignored`) {
 			t.Errorf("err = %v", err)
 		}
 		if cfg.Model != "opus" {
@@ -64,11 +67,21 @@ func TestLoadCoordinatorConfigTokenCaps(t *testing.T) {
 		}
 	})
 
-	t.Run("bad order is reported", func(t *testing.T) {
+	t.Run("bad order warns and keeps the agent line", func(t *testing.T) {
 		root := t.TempDir()
-		writeSporeTOML(t, root, "[coordinator]\ntoken_wrap = 720000\n")
-		if _, err := LoadCoordinatorConfig(root); err == nil || !strings.Contains(err.Error(), "soft < wrap < force") {
-			t.Errorf("err = %v", err)
+		writeSporeTOML(t, root, "[coordinator]\nmodel = \"opus\"\ntoken_wrap = 721000\n")
+		t.Setenv("SPORE_COORDINATOR_MODEL", "")
+		line, err := CoordinatorAgentLine(root)
+		if err != nil || line.Settings.Model != "opus" {
+			t.Errorf("line = %+v, err = %v", line, err)
+		}
+		var warned strings.Builder
+		prev := coordinatorWarnOut
+		coordinatorWarnOut = &warned
+		t.Cleanup(func() { coordinatorWarnOut = prev })
+		LoadCoordinatorConfigWarn(root)
+		if want := "coordinator: token caps need soft < wrap < force, got 250000 / 721000"; !strings.Contains(warned.String(), want) {
+			t.Errorf("warning %q lacks %q", warned.String(), want)
 		}
 	})
 

@@ -58,10 +58,10 @@ type CoordinatorConfig struct {
 // LoadCoordinatorConfig reads `[coordinator]` from <projectRoot>/spore.toml,
 // then layers the host-side driver override (see DriverOverridePath) on
 // top. A missing file returns a zero CoordinatorConfig with no error so
-// callers can treat absent config as "use defaults". An unknown key, a
-// bad token cap (spore.toml or env) or an override error comes back
-// alongside the config built from the rest, so one typo does not zero
-// the section.
+// callers can treat absent config as "use defaults". An unknown key or
+// an override error comes back alongside the config built from the
+// rest, so one typo does not zero the section. Token caps are checked
+// by ResolveTokenCaps: the config is usable with bad ones.
 func LoadCoordinatorConfig(projectRoot string) (CoordinatorConfig, error) {
 	entries, err := sporetoml.ReadSection(projectRoot, "coordinator")
 	if err != nil {
@@ -70,9 +70,6 @@ func LoadCoordinatorConfig(projectRoot string) (CoordinatorConfig, error) {
 	cfg, keyErr := coordinatorFromEntries(entries)
 	if keyErr != nil {
 		keyErr = fmt.Errorf("coordinator: spore.toml %w", keyErr)
-	}
-	if _, capErr := tokenmonitor.ResolveCaps(cfg.TokenCaps); capErr != nil {
-		keyErr = errors.Join(keyErr, fmt.Errorf("coordinator: %w", capErr))
 	}
 	caps := cfg.TokenCaps
 	if cfg, err = withAgentsTable(projectRoot, cfg); err != nil {
@@ -97,6 +94,16 @@ func LoadCoordinatorConfig(projectRoot string) (CoordinatorConfig, error) {
 	return applyDriverOverride(cfg, ov), keyErr
 }
 
+// ResolveTokenCaps is tokenmonitor.ResolveCaps over the config's caps.
+// The caps are usable even when it returns an error.
+func (c CoordinatorConfig) ResolveTokenCaps() (tokenmonitor.Caps, error) {
+	caps, err := tokenmonitor.ResolveCaps(c.TokenCaps)
+	if err != nil {
+		err = fmt.Errorf("coordinator: %w", err)
+	}
+	return caps, err
+}
+
 // coordinatorWarnOut receives LoadCoordinatorConfigWarn's warnings.
 var (
 	coordinatorWarnOut io.Writer = os.Stderr
@@ -104,12 +111,13 @@ var (
 )
 
 // LoadCoordinatorConfigWarn is LoadCoordinatorConfig for callers that
-// carry on with whatever config loaded: the error goes to stderr, once
-// per process per message, since one reconcile loads the config several
-// times.
+// carry on with whatever config loaded: the error and any bad token cap
+// go to stderr, once per process per message, since one reconcile loads
+// the config several times.
 func LoadCoordinatorConfigWarn(projectRoot string) CoordinatorConfig {
 	cfg, err := LoadCoordinatorConfig(projectRoot)
-	if err != nil {
+	_, capErr := cfg.ResolveTokenCaps()
+	if err = errors.Join(err, capErr); err != nil {
 		msg := strings.ReplaceAll(err.Error(), "\n", "; ")
 		if _, dup := coordinatorWarned.LoadOrStore(msg, true); !dup {
 			fmt.Fprintf(coordinatorWarnOut, "spore: warning: %s\n", msg)

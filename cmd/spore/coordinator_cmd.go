@@ -1,8 +1,8 @@
 package main
 
 import (
-	"cmp"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -324,7 +324,7 @@ func runCoordinatorTokenMonitor(_ []string) int {
 		root, _ = os.Getwd()
 	}
 	toml, loadErr := fleet.LoadCoordinatorConfig(root)
-	caps, capErr := tokenmonitor.ResolveCaps(toml.TokenCaps)
+	caps, capErr := toml.ResolveTokenCaps()
 	cfg := tokenmonitor.Config{
 		Inbox:    os.Getenv("SPORE_TASK_INBOX"),
 		SoftCap:  caps.Soft,
@@ -343,7 +343,7 @@ func runCoordinatorTokenMonitor(_ []string) int {
 	// Claude Code and codex drop stderr on exit 0; systemMessage is
 	// what reaches the operator. The hook also runs in sessions that
 	// are not the coordinator: stay silent there.
-	if warn := cmp.Or(loadErr, capErr); warn != nil && result.Level != "skip" {
+	if warn := errors.Join(loadErr, capErr); warn != nil && result.Level != "skip" {
 		_ = json.NewEncoder(os.Stdout).Encode(hooks.Response{
 			SystemMessage: "spore: warning: " + strings.ReplaceAll(warn.Error(), "\n", "; "),
 		})

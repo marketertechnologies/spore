@@ -104,14 +104,26 @@ func TestResolveCaps(t *testing.T) {
 		{
 			name:    "equal caps",
 			file:    CapSettings{Soft: "290000"},
-			want:    defaults,
+			want:    Caps{240000, 280000, 290000},
 			wantErr: []string{"got 290000 / 290000 / 300000"},
 		},
 		{
 			name:    "bad order keeps a lower force",
 			file:    CapSettings{Soft: "175000", Force: "180000"},
-			want:    Caps{130000, 170000, 180000},
-			wantErr: []string{"got 175000 / 170000 / 180000: using 130000 / 170000 / 180000"},
+			want:    Caps{125000, 165000, 175000},
+			wantErr: []string{"got 175000 / 170000 / 180000: using 125000 / 165000 / 175000"},
+		},
+		{
+			name:    "bad order never raises low caps",
+			file:    CapSettings{Soft: "160000", Wrap: "150000"},
+			want:    Caps{100000, 140000, 150000},
+			wantErr: []string{"got 160000 / 150000 / 300000: using 100000 / 140000 / 150000"},
+		},
+		{
+			name:    "bad order ignores a units typo",
+			file:    CapSettings{Soft: "160000", Wrap: "720"},
+			want:    Caps{110000, 150000, 160000},
+			wantErr: []string{"got 160000 / 720 / 300000"},
 		},
 	}
 	for _, tc := range cases {

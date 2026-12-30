@@ -59,14 +59,17 @@ func ResolveCaps(file CapSettings) (Caps, error) {
 	if caps.ordered() {
 		return caps, errors.Join(errs...)
 	}
-	// A force below the default is most likely a smaller context
-	// window, which the default caps would overshoot.
-	safe := defaultCaps
-	if set.Force > 0 && set.Force < DefaultForceCap {
-		if below := capsBelow(set.Force); below.ordered() {
-			safe = below
+	// A cap set below the default force most likely means a small
+	// context window, which the default caps would overshoot. A value
+	// within the soft gap is more likely a units typo (750 for 750000)
+	// and would force a wrap on every turn.
+	lowest := DefaultForceCap
+	for _, v := range []int{set.Soft, set.Wrap, set.Force} {
+		if v > DefaultForceCap-DefaultSoftCap {
+			lowest = min(lowest, v)
 		}
 	}
+	safe := capsBelow(lowest)
 	errs = append(errs, fmt.Errorf("token caps need soft < wrap < force, got %d / %d / %d: using %d / %d / %d",
 		caps.Soft, caps.Wrap, caps.Force, safe.Soft, safe.Wrap, safe.Force))
 	return safe, errors.Join(errs...)
