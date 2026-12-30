@@ -54,10 +54,10 @@ func TestWriteUniqueInboxFilePreservesCollisions(t *testing.T) {
 	body1 := []byte(`{"msg":"first"}`)
 	body2 := []byte(`{"msg":"second"}`)
 
-	if err := writeUniqueInboxFile(dir, 1234, body1); err != nil {
+	if _, err := writeUniqueInboxFile(dir, 1234, body1); err != nil {
 		t.Fatalf("first writeUniqueInboxFile: %v", err)
 	}
-	if err := writeUniqueInboxFile(dir, 1234, body2); err != nil {
+	if _, err := writeUniqueInboxFile(dir, 1234, body2); err != nil {
 		t.Fatalf("second writeUniqueInboxFile: %v", err)
 	}
 
@@ -120,7 +120,7 @@ func inboxMessages(t *testing.T, inbox string) []string {
 
 func TestWriteUniqueInboxFileLeavesNoTemp(t *testing.T) {
 	dir := t.TempDir()
-	if err := writeUniqueInboxFile(dir, 1, []byte(`{"msg":"x"}`)); err != nil {
+	if _, err := writeUniqueInboxFile(dir, 1, []byte(`{"msg":"x"}`)); err != nil {
 		t.Fatal(err)
 	}
 	left, err := os.ReadDir(filepath.Join(dir, ".tmp"))
@@ -134,7 +134,7 @@ func TestWriteUniqueInboxFileFallsBackWithoutHardLinks(t *testing.T) {
 	t.Cleanup(func() { linkFile = os.Link })
 	dir := t.TempDir()
 	for _, m := range []string{"first", "second"} {
-		if err := writeUniqueInboxFile(dir, 7, []byte(`{"msg":"`+m+`"}`)); err != nil {
+		if _, err := writeUniqueInboxFile(dir, 7, []byte(`{"msg":"`+m+`"}`)); err != nil {
 			t.Fatalf("%s: %v", m, err)
 		}
 	}
