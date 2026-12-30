@@ -1,6 +1,7 @@
 package fleet
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/versality/spore/internal/coordinator/tokenmonitor"
 	"github.com/versality/spore/internal/sporetoml"
 	"github.com/versality/spore/internal/task"
 )
@@ -47,6 +49,10 @@ type CoordinatorConfig struct {
 	// session running outside the kernel's spore/<project>/coordinator
 	// slot). Empty disables the check and the kernel spawns its own.
 	ExternalSessionPattern string
+
+	// TokenCaps holds token_soft, token_wrap and token_force as
+	// written; tokenmonitor.ResolveCaps validates and layers them.
+	TokenCaps tokenmonitor.CapSettings
 }
 
 // LoadCoordinatorConfig reads `[coordinator]` from <projectRoot>/spore.toml,
@@ -54,7 +60,8 @@ type CoordinatorConfig struct {
 // top. A missing file returns a zero CoordinatorConfig with no error so
 // callers can treat absent config as "use defaults". An unknown key or
 // an override error comes back alongside the config built from the
-// rest, so one typo does not zero the section.
+// rest, so one typo does not zero the section. Token caps are checked
+// by ResolveTokenCaps: the config is usable with bad ones.
 func LoadCoordinatorConfig(projectRoot string) (CoordinatorConfig, error) {
 	entries, err := sporetoml.ReadSection(projectRoot, "coordinator")
 	if err != nil {
@@ -64,8 +71,10 @@ func LoadCoordinatorConfig(projectRoot string) (CoordinatorConfig, error) {
 	if keyErr != nil {
 		keyErr = fmt.Errorf("coordinator: spore.toml %w", keyErr)
 	}
+	caps := cfg.TokenCaps
 	if cfg, err = withAgentsTable(projectRoot, cfg); err != nil {
-		return CoordinatorConfig{}, err
+		// A broken [agents] table must not raise the coordinator's caps.
+		return CoordinatorConfig{TokenCaps: caps}, errors.Join(keyErr, err)
 	}
 	path, err := DriverOverridePath(projectRoot)
 	if err != nil {
@@ -85,6 +94,16 @@ func LoadCoordinatorConfig(projectRoot string) (CoordinatorConfig, error) {
 	return applyDriverOverride(cfg, ov), keyErr
 }
 
+// ResolveTokenCaps is tokenmonitor.ResolveCaps over the config's caps.
+// The caps are usable even when it returns an error.
+func (c CoordinatorConfig) ResolveTokenCaps() (tokenmonitor.Caps, error) {
+	caps, err := tokenmonitor.ResolveCaps(c.TokenCaps)
+	if err != nil {
+		err = fmt.Errorf("coordinator: %w", err)
+	}
+	return caps, err
+}
+
 // coordinatorWarnOut receives LoadCoordinatorConfigWarn's warnings.
 var (
 	coordinatorWarnOut io.Writer = os.Stderr
@@ -92,12 +111,13 @@ var (
 )
 
 // LoadCoordinatorConfigWarn is LoadCoordinatorConfig for callers that
-// carry on with whatever config loaded: the error goes to stderr, once
-// per process per message, since one reconcile loads the config several
-// times.
+// carry on with whatever config loaded: the error and any bad token cap
+// go to stderr, once per process per message, since one reconcile loads
+// the config several times.
 func LoadCoordinatorConfigWarn(projectRoot string) CoordinatorConfig {
 	cfg, err := LoadCoordinatorConfig(projectRoot)
-	if err != nil {
+	_, capErr := cfg.ResolveTokenCaps()
+	if err = errors.Join(err, capErr); err != nil {
 		msg := strings.ReplaceAll(err.Error(), "\n", "; ")
 		if _, dup := coordinatorWarned.LoadOrStore(msg, true); !dup {
 			fmt.Fprintf(coordinatorWarnOut, "spore: warning: %s\n", msg)
@@ -199,11 +219,23 @@ func coordinatorFromEntries(entries []sporetoml.Entry) (CoordinatorConfig, error
 			cfg.Brief = e.Value
 		case "external_session_pattern":
 			cfg.ExternalSessionPattern = e.Value
+		case "token_soft":
+			cfg.TokenCaps.Soft = capSetting(e)
+		case "token_wrap":
+			cfg.TokenCaps.Wrap = capSetting(e)
+		case "token_force":
+			cfg.TokenCaps.Force = capSetting(e)
 		default:
 			unknown = append(unknown, fmt.Errorf("line %d: unknown key %q in [coordinator]", e.Line, e.Key))
 		}
 	}
 	return cfg, errors.Join(unknown...)
+}
+
+// capSetting keeps an empty value apart from an absent key, so it is
+// reported as bad.
+func capSetting(e sporetoml.Entry) string {
+	return cmp.Or(e.Value, `""`)
 }
 
 // driverPlan is a pending rewrite of the host-side driver override,

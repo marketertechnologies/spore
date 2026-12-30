@@ -2,15 +2,18 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	spore "github.com/versality/spore"
 	"github.com/versality/spore/internal/coordinator/tokenmonitor"
 	"github.com/versality/spore/internal/fleet"
+	"github.com/versality/spore/internal/hooks"
 	"github.com/versality/spore/internal/sporetoml"
 )
 
@@ -29,13 +32,19 @@ Subcommands:
   role-brief      Render the coordinator role brief to stdout.
   state           List state.md blocks and archive done ones host-side.
   token-monitor   Stop-hook: check coordinator context budget. Caps
-                  (soft 250000, finish-unit 290000, force 300000)
-                  are overridable with $SPORE_COORDINATOR_TOKEN_SOFT,
-                  $SPORE_COORDINATOR_TOKEN_WRAP (finish-unit) and
-                  $SPORE_COORDINATOR_TOKEN_FORCE. The respawn command
-                  it prints relaunches the configured agent
-                  ($SPORE_COORDINATOR_AGENT, else [coordinator]
-                  driver).
+                  in tokens, each from its env var, else spore.toml
+                  [coordinator], else the default:
+                    soft         $SPORE_COORDINATOR_TOKEN_SOFT   token_soft   250000
+                    finish-unit  $SPORE_COORDINATOR_TOKEN_WRAP   token_wrap   290000
+                    force        $SPORE_COORDINATOR_TOKEN_FORCE  token_force  300000
+                  Setting force alone moves the unset caps with it
+                  (finish-unit = force - 10000, soft = force - 50000).
+                  It checks only when a turn ends: leave headroom
+                  between force and the model's context window, and
+                  keep every cap inside the window of the model in
+                  use. The respawn command it prints relaunches the
+                  configured agent ($SPORE_COORDINATOR_AGENT, else
+                  [coordinator] driver).
 `
 
 func runCoordinator(args []string) int {
@@ -314,18 +323,30 @@ func runCoordinatorTokenMonitor(_ []string) int {
 	if root == "" {
 		root, _ = os.Getwd()
 	}
+	toml, loadErr := fleet.LoadCoordinatorConfig(root)
+	caps, capErr := toml.ResolveTokenCaps()
 	cfg := tokenmonitor.Config{
 		Inbox:    os.Getenv("SPORE_TASK_INBOX"),
-		SoftCap:  envInt("SPORE_COORDINATOR_TOKEN_SOFT"),
-		HardCap:  envInt("SPORE_COORDINATOR_TOKEN_WRAP"),
-		ForceCap: envInt("SPORE_COORDINATOR_TOKEN_FORCE"),
+		SoftCap:  caps.Soft,
+		HardCap:  caps.Wrap,
+		ForceCap: caps.Force,
 		Respawn:  fleet.CoordinatorRespawnShell(root),
 	}
 
 	result := tokenmonitor.Check(cfg, payload)
 	if result.ShouldFire {
+		// CoordinatorRespawnShell already put the config warning on
+		// stderr.
 		fmt.Fprint(os.Stderr, result.Message)
 		return 2
+	}
+	// Claude Code and codex drop stderr on exit 0; systemMessage is
+	// what reaches the operator. The hook also runs in sessions that
+	// are not the coordinator: stay silent there.
+	if warn := errors.Join(loadErr, capErr); warn != nil && result.Level != "skip" {
+		_ = json.NewEncoder(os.Stdout).Encode(hooks.Response{
+			SystemMessage: "spore: warning: " + strings.ReplaceAll(warn.Error(), "\n", "; "),
+		})
 	}
 	return 0
 }

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/versality/spore/internal/coordinator/tokenmonitor"
 	"github.com/versality/spore/internal/fleet"
 	"github.com/versality/spore/internal/ghapp"
 	"github.com/versality/spore/internal/secrets"
@@ -40,6 +41,10 @@ func TestMain(m *testing.M) {
 	// A coordinator swap must not fall back to the host's launcher.
 	_ = os.Setenv("SPORE_COORDINATOR_HOST_LAUNCHER", filepath.Join(tmpdir, "no-host-launcher"))
 	_ = os.Unsetenv("TMUX_PANE")
+	// A coordinator pane's caps would override the ones under test.
+	for _, k := range []string{tokenmonitor.SoftCapEnv, tokenmonitor.WrapCapEnv, tokenmonitor.ForceCapEnv} {
+		_ = os.Unsetenv(k)
+	}
 	// Unset, the socket falls back to the host's live broker path.
 	_ = os.Setenv("SPORE_SECRETS_SOCKET", filepath.Join(tmpdir, "no-broker.sock"))
 	// Ledger writes and other state from a test must never reach the

@@ -65,6 +65,13 @@ alow_write = []
 	}
 }
 
+func TestCheckKnowsCoordinatorTokenCaps(t *testing.T) {
+	const content = "[coordinator]\ntoken_soft = 1\ntoken_wrap = 2\ntoken_force = 3\n"
+	if got := Check(content); len(got) != 0 {
+		t.Errorf("Check = %v, want none", got)
+	}
+}
+
 func TestCheckRepoSporeTOMLIsClean(t *testing.T) {
 	problems, err := CheckFile(filepath.Join("..", ".."))
 	if err != nil {

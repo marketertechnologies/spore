@@ -11,6 +11,7 @@ import (
 
 	"github.com/versality/spore/codexpolicy"
 	"github.com/versality/spore/internal/callbudget"
+	"github.com/versality/spore/internal/coordinator/tokenmonitor"
 	"github.com/versality/spore/internal/editor"
 	"github.com/versality/spore/internal/sandbox"
 	"github.com/versality/spore/internal/task"
@@ -173,6 +174,11 @@ func coordinatorSessionArgs(projectRoot, session, rolePath string, tomlCfg Coord
 	}
 	if v := coordinatorEffort(tomlCfg); v != "" {
 		args = append(args, "-e", CoordinatorEffortEnv+"="+v)
+	}
+	for _, k := range []string{tokenmonitor.SoftCapEnv, tokenmonitor.WrapCapEnv, tokenmonitor.ForceCapEnv} {
+		if v := os.Getenv(k); v != "" {
+			args = append(args, "-e", k+"="+v)
+		}
 	}
 	if v := coordinatorAutoConnectIDE(projectRoot); v != "" {
 		args = append(args, "-e", editor.AutoConnectIDEEnv+"="+v)
