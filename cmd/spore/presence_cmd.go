@@ -4,39 +4,45 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"sort"
 )
 
 // presenceCommands is the dispatch table of `spore presence`: one line
 // per subcommand, each in its own presence_<name>_cmd.go.
-var presenceCommands = map[string]func([]string) int{
-	"notify": runPresenceNotify,
-}
-
-func runPresence(args []string) int {
-	if len(args) > 0 {
-		if run, ok := presenceCommands[args[0]]; ok {
-			return run(args[1:])
-		}
-		switch args[0] {
-		case "-h", "--help", "help":
-			presenceUsage(os.Stdout)
-			return 0
-		}
-		fmt.Fprintf(os.Stderr, "spore presence: unknown subcommand %q\n", args[0])
-	}
-	presenceUsage(os.Stderr)
-	return 2
+var presenceCommands = []struct {
+	name, summary string
+	run           func(args []string) int
+}{
+	{"brief", "Say what is going on across all projects, in a few sentences.", func(args []string) int {
+		return runPresenceBrief(args, os.Stdout, os.Stderr)
+	}},
+	{"notify", "Text the operator's phone through ntfy, one pass.", runPresenceNotify},
+	{"reply", "Answer a talk message (run by the coordinator).", runPresenceReply},
+	{"serve", "Serve the push-to-talk page on loopback.", runPresenceServe},
 }
 
 func presenceUsage(w io.Writer) {
-	names := make([]string, 0, len(presenceCommands))
-	for name := range presenceCommands {
-		names = append(names, name)
+	fmt.Fprint(w, "spore presence - optional add-on; nothing sends or listens until you switch it on\n\nUsage:\n  spore presence <subcommand> [args]\n\nSubcommands:\n")
+	for _, c := range presenceCommands {
+		fmt.Fprintf(w, "  %-8s %s\n", c.name, c.summary)
 	}
-	sort.Strings(names)
-	fmt.Fprintln(w, "spore presence - optional add-on, off until configured\n\nUsage:")
-	for _, name := range names {
-		fmt.Fprintf(w, "  spore presence %s [flags]\n", name)
+}
+
+func runPresence(args []string) int {
+	if len(args) == 0 {
+		presenceUsage(os.Stderr)
+		return 2
 	}
+	switch args[0] {
+	case "-h", "--help", "help":
+		presenceUsage(os.Stdout)
+		return 0
+	}
+	for _, c := range presenceCommands {
+		if c.name == args[0] {
+			return c.run(args[1:])
+		}
+	}
+	fmt.Fprintf(os.Stderr, "spore presence: unknown subcommand %q\n\n", args[0])
+	presenceUsage(os.Stderr)
+	return 2
 }

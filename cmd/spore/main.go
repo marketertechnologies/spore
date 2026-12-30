@@ -54,7 +54,7 @@ Commands:
   doctor     Drift checks (binary, managed settings, Claude Code, units, secrets).
   sandbox    Claude Code sandbox settings for spore panes (settings, prepare).
   secrets    Use project secrets through the secrets broker without reading them.
-  presence   Optional operator add-on, off until configured (spore presence help).
+  presence   Reach and be reached by a host you are away from (spore presence help).
 `
 
 const lintUsage = `spore lint - run portable lints over the working tree
