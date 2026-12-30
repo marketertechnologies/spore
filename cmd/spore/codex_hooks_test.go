@@ -100,6 +100,10 @@ func assertCodexBlock(t *testing.T, code int, stderr, want string) {
 }
 
 func TestCoordinatorTokenMonitorCodexStopBlocks(t *testing.T) {
+	// A spore pane exports the host's caps.
+	t.Setenv("SPORE_COORDINATOR_TOKEN_SOFT", "")
+	t.Setenv("SPORE_COORDINATOR_TOKEN_WRAP", "")
+	t.Setenv("SPORE_COORDINATOR_TOKEN_FORCE", "")
 	state := t.TempDir()
 	t.Setenv("SPORE_COORDINATOR_STATE_DIR", state)
 	t.Setenv("SPORE_TASK_INBOX", filepath.Join(state, "proj", "inbox"))

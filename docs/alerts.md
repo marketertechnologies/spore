@@ -61,3 +61,51 @@ Check: `spore fleet status` (alerts), and the panes' inboxes drain within a minu
 ## Blank credentials file
 
 On a failed OAuth refresh Claude Code itself writes an empty login into `~/.claude/.credentials.json` (`accessToken: ""`, `expiresAt: 0`), which logs out every pane on the host. This is Claude Code's behavior, reproduced with a standalone `claude -p` and no spore code involved. Spore never writes that file: `spore budget` reads it and, on a 401, marks the budget stale instead of refreshing (see `docs/budget.md`). Recovery is the `/login` plus `spore fleet nudge` above. To check the login without printing tokens, run `claude auth status --json` (it exits 1 and reports `loggedIn: false` when logged out).
+
+## Phone alerts
+
+The notices above end in `tmux display-message` and the coordinator inbox, so nobody sees them while no client is attached. `spore presence notify` sends one short text to the operator's phone through [ntfy](https://ntfy.sh). One way only: nothing reads replies. Off until configured.
+
+### Turn it on
+
+1. Pick a long random topic and subscribe to it in the ntfy app. On a public ntfy server the topic is the only secret.
+2. Write `~/.config/spore/presence/notify.toml` (directory 0700, file 0600) as the agent user:
+
+   ```toml
+   url = "https://<your ntfy server>"
+   topic = "<your topic>"
+   # token = "<access token>"
+   # kinds = ["login", "login-expiry", "usage-limit", "finished", "needs-you"]
+   ```
+
+   `url` must be HTTPS (plain HTTP only for loopback). Without `kinds` every kind is sent. A group- or world-readable file is refused.
+3. `spore presence notify --test` sends a test message.
+4. Run a pass every minute: `services.spore-fleet.presence.notify.enable = true`, or your own timer. It needs `claude` on `PATH` and must run outside the Claude Code sandbox, which hides the settings; inside it the command says so and fails.
+
+### What is sent
+
+| kind | text | from |
+| --- | --- | --- |
+| `login` | `spore: logged out of Claude, run /login` | the `login` claim, or `claude auth status --json` |
+| `login-expiry` | `spore: Claude login ends <time>, run /login` | `loginExpiresAt`, 7 and 2 days before |
+| `usage-limit` | `spore: usage limit reached, resets <time>` | the `usage-limit` claim; the time from the resume schedule, when known |
+| `finished` | `<project>: finished, <slug>` | `role.phase` done or `task.done`, one message for both |
+| `needs-you` | `<project>: needs you, <slug> escalated` or `keeps crashing`, or `coordinator keeps crashing` | escalation (`role.phase`, `state/escalated-*`), `*.crashloop` events, the `coordinator-crash@<project>` claim |
+
+The text is a fixed template plus the project, the slug and a parsed time. Event text, code, paths, tokens and email addresses never leave the host; project and slug are cut to 48 characters and scrubbed.
+
+### Behavior
+
+- Each incident is sent once. The sender keeps its own record in `<state dir>/spore/presence/notify.json`, because claims are released after a later successful turn; a claim released and raised again is a new incident.
+- The first run records the current position of every ledger and escalation marker and sends no history. A claim or a logged-out state that is live then is sent.
+- After a long stop, ledger events and escalation markers older than 7 days are not sent.
+- What happens while a kind is left out of `kinds` is not sent after it is added back. A claim, logged-out state or login-expiry window that is still live then is current state and is sent.
+- A failed send is not recorded and is retried on the next pass; a pass stops at its first failure. Send timeout is 10 seconds, redirects are not followed, and errors never name the URL, topic or token. Undelivered ledger messages are dropped after 7 days. A state (claim, marker, login) that ends before it could be sent is not sent.
+- A project whose files cannot be read is reported on stderr and the command exits non-zero after sending the rest.
+- `--dry-run` prints what a pass would send and records nothing.
+
+### Not covered
+
+- The host being off or offline: nothing runs to send the message.
+- A coordinator waiting on a question menu: no signal exists for that.
+- Login and login-expiry messages need a `claude` on `PATH` that can read the credentials file; without one only the `login` claim is reported.
