@@ -19,7 +19,7 @@ const anyKey = "*"
 // flags it. Prefix entries ending in "." match one dotted level, as in
 // [matter.linear].
 var schema = map[string][]string{
-	"coordinator":          {"driver", "model", "brief", "external_session_pattern"},
+	"coordinator":          {"driver", "model", "brief", "external_session_pattern", "token_soft", "token_wrap", "token_force"},
 	"fleet":                {"max_workers", "account_tier", "pre_start", "pre_start_timeout_seconds", "worktree_base", "role_stall_minutes"},
 	"fleet.workers":        {"default"},
 	"fleet.workers.ratio":  {anyKey},

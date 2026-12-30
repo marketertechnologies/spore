@@ -274,6 +274,24 @@ effort = "low"
 
 A task overrides its own panes with `model:` and `effort:` in the frontmatter, for every pane that runs the task's agent (a reviewer slot pinned to another agent keeps its config). Claude gets `--model` / `--effort`; codex gets `-m` / `model_reasoning_effort` and rejects `max`. An unset codex effort still follows the task's `complexity:`, an unset codex model `SPORE_CODEX_MODEL`. `[agents.coordinator]` `model` wins over `[coordinator]` `model`; `spore coordinator swap` to the other driver drops the effort. Launchers read `SPORE_AGENT_MODEL` / `SPORE_AGENT_EFFORT` (worker) and `SPORE_COORDINATOR_MODEL` / `SPORE_COORDINATOR_EFFORT` (coordinator). `spore fleet status` and `spore task status` print what each pane resolves to. Unknown `[agents.*]` tables and keys warn on stderr. The reviewer slot `effort` under `[fleet.reviewers.<A|B>]` is the `/code-review` level, not this one.
 
+### Coordinator token caps
+
+The coordinator's Stop hook (`spore coordinator token-monitor`) reads the context size when a turn ends and asks for a wrap past three caps. Unset keys keep the defaults:
+
+```toml
+# spore.toml
+[coordinator]
+token_soft = 650000    # default 250000: one reminder, wrap at the next natural break
+token_wrap = 720000    # default 290000: finish the unit in flight, then wrap
+token_force = 750000   # default 300000: wrap immediately
+```
+
+Each cap comes from its env var (`SPORE_COORDINATOR_TOKEN_SOFT`, `_WRAP`, `_FORCE`), else `spore.toml`, else the default. The env vars reach coordinator sessions from the reconciler's environment, so `services.spore-fleet.extraEnv` sets them host-wide; a session picks up a new value on its next spawn. A `spore.toml` edit takes effect on the next Stop, without a respawn.
+
+Setting only the force cap moves the unset ones with it: wrap = force - 10000, soft = force - 50000 (a force of 50000 or less keeps the default proportions instead). An unset soft cap that would land at or above the wrap cap is put 40000 under it instead (in the default proportions for a wrap of 40000 or less). A cap you set is never replaced by a derived one. A value that is not a positive integer is ignored, and caps that do not resolve to soft < wrap < force are replaced by safe ones (the defaults, or caps derived from a force set below 300000). Both are reported to the operator when a turn ends and by the commands that load the config; `spore config check` checks key names only.
+
+The monitor only checks when a turn ends, so one long turn can run far past a cap (408k was seen against the 300k force cap): leave headroom between `token_force` and the model's context window. All three caps must fit the model in use.
+
 ## Editor
 
 The coordinator can connect to the operator's VS Code window (Claude

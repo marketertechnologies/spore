@@ -1,6 +1,7 @@
 package fleet
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/versality/spore/internal/coordinator/tokenmonitor"
 	"github.com/versality/spore/internal/sporetoml"
 	"github.com/versality/spore/internal/task"
 )
@@ -47,14 +49,19 @@ type CoordinatorConfig struct {
 	// session running outside the kernel's spore/<project>/coordinator
 	// slot). Empty disables the check and the kernel spawns its own.
 	ExternalSessionPattern string
+
+	// TokenCaps holds token_soft, token_wrap and token_force as
+	// written; tokenmonitor.ResolveCaps validates and layers them.
+	TokenCaps tokenmonitor.CapSettings
 }
 
 // LoadCoordinatorConfig reads `[coordinator]` from <projectRoot>/spore.toml,
 // then layers the host-side driver override (see DriverOverridePath) on
 // top. A missing file returns a zero CoordinatorConfig with no error so
-// callers can treat absent config as "use defaults". An unknown key or
-// an override error comes back alongside the config built from the
-// rest, so one typo does not zero the section.
+// callers can treat absent config as "use defaults". An unknown key, a
+// bad token cap (spore.toml or env) or an override error comes back
+// alongside the config built from the rest, so one typo does not zero
+// the section.
 func LoadCoordinatorConfig(projectRoot string) (CoordinatorConfig, error) {
 	entries, err := sporetoml.ReadSection(projectRoot, "coordinator")
 	if err != nil {
@@ -64,8 +71,13 @@ func LoadCoordinatorConfig(projectRoot string) (CoordinatorConfig, error) {
 	if keyErr != nil {
 		keyErr = fmt.Errorf("coordinator: spore.toml %w", keyErr)
 	}
+	if _, capErr := tokenmonitor.ResolveCaps(cfg.TokenCaps); capErr != nil {
+		keyErr = errors.Join(keyErr, fmt.Errorf("coordinator: %w", capErr))
+	}
+	caps := cfg.TokenCaps
 	if cfg, err = withAgentsTable(projectRoot, cfg); err != nil {
-		return CoordinatorConfig{}, err
+		// A broken [agents] table must not raise the coordinator's caps.
+		return CoordinatorConfig{TokenCaps: caps}, errors.Join(keyErr, err)
 	}
 	path, err := DriverOverridePath(projectRoot)
 	if err != nil {
@@ -199,11 +211,23 @@ func coordinatorFromEntries(entries []sporetoml.Entry) (CoordinatorConfig, error
 			cfg.Brief = e.Value
 		case "external_session_pattern":
 			cfg.ExternalSessionPattern = e.Value
+		case "token_soft":
+			cfg.TokenCaps.Soft = capSetting(e)
+		case "token_wrap":
+			cfg.TokenCaps.Wrap = capSetting(e)
+		case "token_force":
+			cfg.TokenCaps.Force = capSetting(e)
 		default:
 			unknown = append(unknown, fmt.Errorf("line %d: unknown key %q in [coordinator]", e.Line, e.Key))
 		}
 	}
 	return cfg, errors.Join(unknown...)
+}
+
+// capSetting keeps an empty value apart from an absent key, so it is
+// reported as bad.
+func capSetting(e sporetoml.Entry) string {
+	return cmp.Or(e.Value, `""`)
 }
 
 // driverPlan is a pending rewrite of the host-side driver override,
