@@ -230,6 +230,38 @@ func ActiveAlerts() []string {
 	return out
 }
 
+// Claim is one raised alert. Project is empty on the host-wide claim.
+type Claim struct {
+	Kind    AlertKind
+	Project string
+}
+
+// Claims lists the alerts still claimed. Unlike ActiveAlerts it
+// reports an unreadable alerts dir instead of reading it as quiet.
+func Claims() ([]Claim, error) {
+	dir := AlertsDir()
+	if dir == "" {
+		return nil, errors.New("alerts: no state dir")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var out []Claim
+	for _, e := range entries {
+		kind, project, _ := strings.Cut(e.Name(), "@")
+		k := AlertKind(kind)
+		if e.IsDir() || (k != AlertUsageLimit && k != AlertLogin && k != AlertCoordinatorCrash) {
+			continue
+		}
+		out = append(out, Claim{Kind: k, Project: project})
+	}
+	return out, nil
+}
+
 // RaiseCoordinatorCrash tells the operator once per incident that
 // project's coordinator crash-looped: shown on every attached tmux
 // client and listed by `spore fleet status` until

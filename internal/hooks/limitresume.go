@@ -2,7 +2,9 @@ package hooks
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -192,19 +194,32 @@ func limitResumePath(project string) (string, error) {
 
 // LoadLimitResume returns project's resume state, if any.
 func LoadLimitResume(project string) (LimitResume, bool) {
+	s, ok, err := ReadLimitResume(project)
+	return s, ok && err == nil
+}
+
+// ReadLimitResume is LoadLimitResume with a file that cannot be read
+// or decoded reported instead of read as no state.
+func ReadLimitResume(project string) (LimitResume, bool, error) {
 	path, err := limitResumePath(project)
 	if err != nil {
-		return LimitResume{}, false
+		return LimitResume{}, false, err
 	}
 	b, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return LimitResume{}, false, nil
+	}
 	if err != nil {
-		return LimitResume{}, false
+		return LimitResume{}, false, err
 	}
 	var s LimitResume
-	if json.Unmarshal(b, &s) != nil || s.FireAt.IsZero() {
-		return LimitResume{}, false
+	if err := json.Unmarshal(b, &s); err != nil {
+		return LimitResume{}, false, fmt.Errorf("limit resume: %w", err)
 	}
-	return s, true
+	if s.FireAt.IsZero() {
+		return LimitResume{}, false, errors.New("limit resume: no fire time")
+	}
+	return s, true, nil
 }
 
 // SaveLimitResume writes project's pending resume atomically.
