@@ -35,6 +35,9 @@ const (
 	// it was woken for still wait; after inboxWakeQuick of them the
 	// spacing grows to inboxWakeSlow, so a pane whose watcher never
 	// runs costs one turn an hour and is still not abandoned.
+	// A claimed message is woken for inboxWakeQuick times and then
+	// left: a wake that can deliver it acks or requeues it, so one
+	// still claimed is another session's and never will be.
 	inboxWakeEvery = 5 * time.Minute
 	inboxWakeQuick = 3
 	inboxWakeSlow  = time.Hour
@@ -61,6 +64,8 @@ type inboxWakeRecord struct {
 	Files []string  `json:"files"`
 	Last  time.Time `json:"last"`
 	Count int       `json:"count"`
+	// Tries counts the wakes each still claimed message has had.
+	Tries map[string]int `json:"tries,omitempty"`
 }
 
 // wakeStuckInboxes types one wake line into each coordinator or worker
@@ -97,17 +102,14 @@ func wakeStuckInbox(projectRoot, session, slug string, res *Result) error {
 	}
 	now := nowFunc()
 	// Cheap look first: most panes have nothing waiting.
-	if len(stuckMessages(inbox, time.Time{}, now)) == 0 {
+	if unclaimed, claimed := stuckMessages(inbox, time.Time{}, now); len(unclaimed)+len(claimed) == 0 {
 		return nil
 	}
 	state, ok := inboxWakeState(session)
 	if !ok || state.InMode {
 		return nil
 	}
-	files := stuckMessages(inbox, state.Started, now)
-	if len(files) == 0 {
-		return nil
-	}
+	unclaimed, claimed := stuckMessages(inbox, state.Started, now)
 
 	dir, err := fleetStateDir(projectRoot, "inbox-wake")
 	if err != nil {
@@ -115,10 +117,19 @@ func wakeStuckInbox(projectRoot, session, slug string, res *Result) error {
 	}
 	path := filepath.Join(dir, slug+".json")
 	rec := loadInboxWake(path)
+	files := unclaimed
+	for _, f := range claimed {
+		if rec.Tries[f] < inboxWakeQuick {
+			files = append(files, f)
+		}
+	}
+	if len(files) == 0 {
+		return nil
+	}
 	// A wake that drained its messages ends the episode; new ones
 	// stuck later start over.
 	if !slices.ContainsFunc(files, func(f string) bool { return slices.Contains(rec.Files, f) }) {
-		rec = inboxWakeRecord{}
+		rec = inboxWakeRecord{Tries: rec.Tries}
 	}
 	every := inboxWakeEvery
 	if rec.Count >= inboxWakeQuick {
@@ -132,7 +143,11 @@ func wakeStuckInbox(projectRoot, session, slug string, res *Result) error {
 		return nil
 	}
 	prev := rec
-	rec = inboxWakeRecord{Files: files, Last: now, Count: rec.Count + 1}
+	tries := map[string]int{}
+	for _, f := range claimed {
+		tries[f] = rec.Tries[f] + 1
+	}
+	rec = inboxWakeRecord{Files: files, Last: now, Count: rec.Count + 1, Tries: tries}
 	// Saved before typing: a pass that dies mid-send must not type
 	// again on the next tick.
 	if err := saveInboxWake(path, rec); err != nil {
@@ -155,17 +170,18 @@ func wakeStuckInbox(projectRoot, session, slug string, res *Result) error {
 	return err
 }
 
-// stuckMessages lists the messages waiting longer than inboxStuckAfter,
-// relative to the inbox: unclaimed ones by the time they were written,
-// claimed ones (inflight/<session>/) by the last claim into their dir.
-// A claim older than the pane's process belongs to an agent that is
-// gone (respawn): no wake delivers it.
-func stuckMessages(inbox string, started, now time.Time) []string {
-	var out []string
+// stuckMessages lists the messages waiting longer than inboxStuckAfter:
+// unclaimed ones by the time they were written, claimed ones
+// (inflight/<session>/) by the last claim into their dir. A claim older
+// than the pane's process belongs to an agent that is gone (respawn):
+// no wake delivers it.
+func stuckMessages(inbox string, started, now time.Time) (unclaimed, claimed []string) {
 	old := func(t time.Time) bool { return now.Sub(t) >= inboxStuckAfter }
+	// A requeued message keeps its identity across the rename.
+	name := func(e os.DirEntry) string { return strings.TrimPrefix(e.Name(), "redeliver-") }
 	for _, e := range jsonFiles(inbox) {
 		if info, err := e.Info(); err == nil && old(info.ModTime()) {
-			out = append(out, e.Name())
+			unclaimed = append(unclaimed, name(e))
 		}
 	}
 	root := filepath.Join(inbox, "inflight")
@@ -179,15 +195,10 @@ func stuckMessages(inbox string, started, now time.Time) []string {
 			continue
 		}
 		for _, e := range jsonFiles(filepath.Join(root, d.Name())) {
-			out = append(out, e.Name())
+			claimed = append(claimed, name(e))
 		}
 	}
-	// A requeued message keeps its identity across the rename.
-	for i, n := range out {
-		out[i] = strings.TrimPrefix(n, "redeliver-")
-	}
-	slices.Sort(out)
-	return out
+	return unclaimed, claimed
 }
 
 func jsonFiles(dir string) []os.DirEntry {

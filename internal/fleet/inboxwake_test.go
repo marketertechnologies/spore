@@ -299,6 +299,41 @@ func TestInboxWake_OrphanedClaimIgnored(t *testing.T) {
 	}
 }
 
+// A claim an earlier session of the same process left (Escape, then
+// /clear) is never delivered or acked: the pane is woken for it three
+// times, and it holds back no later message.
+func TestInboxWake_ClaimOfEarlierSessionIsGivenUp(t *testing.T) {
+	root, s := wakeFixture(t)
+	s.screens[coordSession] = []string{stuckIdle}
+	s.state[coordSession] = paneState{Started: s.now.Add(-time.Hour)}
+	inbox := inboxOf(t, root, coordSession)
+	writeAged(t, inbox, "inflight/old/001.json", s.now.Add(-2*time.Minute))
+	start := s.now
+	at := func(d time.Duration, want int) {
+		t.Helper()
+		s.now = start.Add(d)
+		s.pass(t, root, coordSession)
+		if len(s.sent) != want {
+			t.Fatalf("at +%s: %d wakes, want %d", d, len(s.sent), want)
+		}
+	}
+	at(0, 1)
+	at(5*time.Minute, 2)
+	at(10*time.Minute, 3)
+	at(2*time.Hour, 3)
+	at(20*time.Hour, 3)
+	writeAged(t, inbox, "002.json", start.Add(20*time.Hour))
+	at(20*time.Hour+2*time.Minute, 4)
+	// The unclaimed one keeps its retries; the old claim stays out.
+	at(20*time.Hour+7*time.Minute, 5)
+	at(20*time.Hour+12*time.Minute, 6)
+	at(21*time.Hour+12*time.Minute, 7)
+	ev := wakeEvents(t)
+	if got := ev[len(ev)-1].Fields["waiting"]; got != "1" {
+		t.Errorf("waiting = %s, want the new message only", got)
+	}
+}
+
 func TestInboxWake_RateLimit(t *testing.T) {
 	root, s := wakeFixture(t)
 	s.screens[coordSession] = []string{stuckIdle}
