@@ -259,6 +259,37 @@ func TestRateLimits(t *testing.T) {
 	r.expect(call{method: "GET", path: "/app.css"}, http.StatusTooManyRequests)
 }
 
+func TestForeignPagesDoNotSpendTheBudget(t *testing.T) {
+	r := newRig(t)
+	get := func(site, dest string) int {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, r.ts.URL+"/", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Sec-Fetch-Site", site)
+		req.Header.Set("Sec-Fetch-Dest", dest)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		return res.StatusCode
+	}
+	for range requestRate + 1 {
+		for _, c := range [][2]string{{"cross-site", "empty"}, {"same-site", "image"}, {"cross-site", "iframe"}} {
+			if code := get(c[0], c[1]); code != http.StatusForbidden {
+				t.Fatalf("%v: status %d, want 403", c, code)
+			}
+		}
+	}
+	for _, c := range [][2]string{{"same-origin", "empty"}, {"none", "document"}, {"cross-site", "document"}} {
+		if code := get(c[0], c[1]); code != http.StatusOK {
+			t.Errorf("%v: status %d, want 200", c, code)
+		}
+	}
+}
+
 func TestUnknownAndPathLikeProject(t *testing.T) {
 	r := newRig(t)
 	r.login()

@@ -1,8 +1,6 @@
 package main
 
 import (
-	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -31,16 +29,12 @@ func runPresenceReply(args []string) int {
 
 // presenceReply takes a nil stdin when there is nothing to pipe from.
 func presenceReply(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("presence reply", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	fs.Usage = func() { fmt.Fprint(stderr, presenceReplyUsage) }
-	to := fs.String("to", "", "")
-	switch err := fs.Parse(args); {
-	case errors.Is(err, flag.ErrHelp):
+	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help") {
+		fmt.Fprint(stderr, presenceReplyUsage)
 		return 0
-	case err != nil:
-		return 2
-	case *to == "" || (fs.NArg() == 0 && stdin == nil):
+	}
+	to, words := replyArgs(args)
+	if to == "" || (len(words) == 0 && stdin == nil) {
 		fmt.Fprint(stderr, presenceReplyUsage)
 		return 2
 	}
@@ -48,8 +42,8 @@ func presenceReply(args []string, stdin io.Reader, stdout, stderr io.Writer) int
 		fmt.Fprintln(stderr, "spore presence reply:", err)
 		return 1
 	}
-	text := strings.Join(fs.Args(), " ")
-	if fs.NArg() == 0 {
+	text := strings.Join(words, " ")
+	if len(words) == 0 {
 		b, err := io.ReadAll(io.LimitReader(stdin, talk.MaxReply+1))
 		if err != nil {
 			return failed(err)
@@ -64,9 +58,24 @@ func presenceReply(args []string, stdin io.Reader, stdout, stderr io.Writer) int
 	if err != nil {
 		return failed(err)
 	}
-	if err := store.Reply(*to, text); err != nil {
+	if err := store.Reply(to, text); err != nil {
 		return failed(err)
 	}
 	fmt.Fprintln(stdout, "reply stored")
 	return 0
+}
+
+// replyArgs is not a flag.FlagSet: everything after the id is text, and
+// a reply that opens with a dash list must not be read as a flag.
+func replyArgs(args []string) (to string, words []string) {
+	switch {
+	case len(args) >= 2 && args[0] == "--to":
+		to, words = args[1], args[2:]
+	case len(args) >= 1 && strings.HasPrefix(args[0], "--to="):
+		to, words = strings.TrimPrefix(args[0], "--to="), args[1:]
+	}
+	if len(words) > 0 && words[0] == "--" {
+		words = words[1:]
+	}
+	return to, words
 }

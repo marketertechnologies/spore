@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -88,6 +89,10 @@ func TestPresenceReply(t *testing.T) {
 	}{
 		{args: []string{"--to", m.ID, "from", "args"}, code: 0},
 		{stdin: "from stdin\n", args: []string{"--to", m.ID}, code: 0},
+		{args: []string{"--to", m.ID, "- one item"}, code: 0},
+		{args: []string{"--to=" + m.ID, "--", "--two"}, code: 0},
+		{args: []string{"--help"}, code: 0},
+		{args: []string{"--to"}, code: 2},
 		{args: []string{"--to", "000000000000000000000000", "x"}, code: 1},
 		{stdin: strings.Repeat("a", talk.MaxReply+1), args: []string{"--to", m.ID}, code: 1},
 		{args: []string{"--to", m.ID}, code: 1},
@@ -102,7 +107,11 @@ func TestPresenceReply(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r := entries[0].Replies; len(r) != 2 || r[0].Text != "from args" || r[1].Text != "from stdin" {
-		t.Errorf("replies: %+v", r)
+	var got []string
+	for _, r := range entries[0].Replies {
+		got = append(got, r.Text)
+	}
+	if want := []string{"from args", "from stdin", "- one item", "--two"}; !slices.Equal(got, want) {
+		t.Errorf("replies %q, want %q", got, want)
 	}
 }

@@ -153,6 +153,12 @@ func (s *Server) Handler() http.Handler {
 			fail(w, http.StatusForbidden, "host not allowed")
 			return
 		}
+		// Refused before counting, or any web page open in a browser
+		// that reaches the port could spend the operator's budget.
+		if foreignPage(r) {
+			fail(w, http.StatusForbidden, "cross-site request")
+			return
+		}
 		if !s.requests.allow(s.store.Now()) {
 			fail(w, http.StatusTooManyRequests, "too many requests")
 			return
@@ -170,6 +176,16 @@ func (s *Server) Handler() http.Handler {
 		}
 		mux.ServeHTTP(w, r)
 	})
+}
+
+// foreignPage reports a request the browser says another page made. A
+// link to the page is let through: it loads a document, in view.
+func foreignPage(r *http.Request) bool {
+	site := r.Header.Get("Sec-Fetch-Site")
+	if site != "cross-site" && site != "same-site" {
+		return false
+	}
+	return r.Method != http.MethodGet || r.Header.Get("Sec-Fetch-Dest") != "document"
 }
 
 // splitHost splits a Host header value, filling defaultPort when it has

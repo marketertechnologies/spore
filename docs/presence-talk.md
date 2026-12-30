@@ -36,7 +36,7 @@ Pick a project, type or hold "Hold to talk" and speak, check the text, then pres
 
 ## Use it from a phone
 
-A phone needs HTTPS in front of the page: without it the browser gives no microphone, and the port is not reachable anyway. Set up a proxy that only your own devices can reach, for example a private-network proxy, point it at `127.0.0.1:8377`, and add the name it serves to `hosts`. The proxy must pass the original `Host` header through (with nginx, `proxy_set_header Host $host;`): a request whose `Origin` does not match its `Host` is refused. spore does not set this up, and the page is not meant for the public internet.
+A phone needs HTTPS in front of the page: without it the browser gives no microphone, and the port is not reachable anyway. Set up a proxy that only your own devices can reach, for example a private-network proxy, point it at `127.0.0.1:8377`, and add the name it serves to `hosts`. The proxy must pass the original `Host` header through, port included (with nginx, `proxy_set_header Host $http_host;`): a request whose `Origin` does not match its `Host` is refused. spore does not set this up, and the page is not meant for the public internet.
 
 Where the phone's browser has no speech recognition, the text box still works, so use the keyboard's dictation.
 
@@ -83,4 +83,4 @@ Delete the history with `rm -r ~/.local/state/spore/presence/talk`. Remove the e
 
 ## Limits
 
-Sessions live in memory for up to 7 days, so restarting `serve` logs every browser out. Per minute the server takes 10 login attempts, 20 messages and 600 requests in total, counted for all clients together, so a local process that floods the port can lock you out until it stops. A message holds at most 4000 bytes.
+Sessions live in memory for up to 7 days, so restarting `serve` logs every browser out. Per minute the server takes 10 login attempts, 20 messages and 600 requests in total, counted for all clients together, so a local process that floods the port can lock you out until it stops. Requests a browser marks as made by another web page are refused without being counted. A message holds at most 4000 bytes.
