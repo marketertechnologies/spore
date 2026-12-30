@@ -79,8 +79,8 @@ It needs no token and no settings, and works in a sandboxed pane. An unknown id 
 | `~/.local/state/spore/coordinator/<project>/inbox/` | The delivered envelopes, under `read/` once handled. |
 | The coordinator's agent transcript | Both sides, as part of the session, wherever the agent keeps its transcripts. |
 
-Delete the history with `rm -r ~/.local/state/spore/presence/talk`. Remove the envelopes with `grep -l presence-talk ~/.local/state/spore/coordinator/*/inbox/read/*.json | xargs rm`. Transcripts follow the agent's own retention settings. With `XDG_STATE_HOME` set, the paths start there instead.
+Delete the history with `rm -r ~/.local/state/spore/presence/talk`. Remove the envelopes with `grep -l '"source":"presence-talk"' ~/.local/state/spore/coordinator/*/inbox/read/*.json | xargs -r rm`. Transcripts follow the agent's own retention settings. With `XDG_STATE_HOME` set, the paths start there instead.
 
 ## Limits
 
-Sessions live in memory for up to 7 days, so restarting `serve` logs every browser out. Per minute the server takes 10 login attempts, 20 messages and 600 requests in total. A message holds at most 4000 bytes.
+Sessions live in memory for up to 7 days, so restarting `serve` logs every browser out. Per minute the server takes 10 login attempts, 20 messages and 600 requests in total, counted for all clients together, so a local process that floods the port can lock you out until it stops. A message holds at most 4000 bytes.

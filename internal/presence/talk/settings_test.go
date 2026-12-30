@@ -88,6 +88,18 @@ func TestSettingsNonLoopbackRefused(t *testing.T) {
 	}
 }
 
+func TestListenInUseOmitsAddress(t *testing.T) {
+	first, err := Listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	_, err = Listen(first.Addr().String())
+	if err == nil || strings.Contains(err.Error(), "127.0.0.1") {
+		t.Errorf("second bind: %v", err)
+	}
+}
+
 func TestSettingsErrorsNeverRepeatValues(t *testing.T) {
 	const secret = "s3cr3t-value-s3cr3t-value-s3cr3t-value"
 	for _, content := range []string{

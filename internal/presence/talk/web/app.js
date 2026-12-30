@@ -46,7 +46,6 @@
       await loadProjects();
     } catch (error) {
       if (error.status === 401) return showLogin();
-      $("status").textContent = "Cannot reach the server: " + error.message;
     }
     $("login").hidden = true;
     $("talk").hidden = false;
@@ -63,7 +62,7 @@
       rendered = "";
     }
     $("send").disabled = !projects.length || recognizer !== null;
-    if (!projects.length) $("status").textContent = "No coordinator has run on this host yet.";
+    $("connection").textContent = projects.length ? "" : "No coordinator has run on this host yet.";
   }
 
   async function poll() {
@@ -75,7 +74,7 @@
       render();
     } catch (error) {
       if (error.status === 401) return showLogin();
-      $("status").textContent = "Cannot reach the server: " + error.message;
+      $("connection").textContent = "Cannot reach the server: " + error.message;
     }
     clearTimeout(timer);
     timer = setTimeout(poll, 1500);
@@ -160,7 +159,7 @@
       if (error.status === 401) return showLogin();
       $("status").textContent = "Not sent: " + error.message;
     } finally {
-      $("send").disabled = false;
+      $("send").disabled = !$("project").value;
     }
   });
 
