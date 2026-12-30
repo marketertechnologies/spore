@@ -190,6 +190,7 @@ func Reconcile(cfg Config) (Result, error) {
 	if coordinatorWarning != "" {
 		res.warn(coordinatorWarning)
 	}
+	wakeStuckInboxes(cfg.ProjectRoot, sessions, &res)
 	res.Warnings = append(res.Warnings, noticeBadTasks(cfg.ProjectRoot, badTasks)...)
 
 	// Reap first so freed slots count toward the cap on spawn.

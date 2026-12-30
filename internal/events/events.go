@@ -46,6 +46,7 @@ const (
 	Redaction          = "redaction"
 	LimitResumeSched   = "limit.resume.scheduled"
 	LimitResumeFired   = "limit.resume.fired"
+	InboxWake          = "inbox.wake"
 )
 
 // FileName is the ledger's name inside the project state dir.

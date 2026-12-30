@@ -31,6 +31,7 @@ Content rules: no prompt text, no model output, no secret values. `detail` and `
 | `alert` | `spore hooks stop-failure` | any Claude Code `StopFailure` (`fields.error` is the kind) |
 | `limit.resume.scheduled` | `spore hooks stop-failure`, role-loop stall check | a usage-limit resume was set (`fields.fire_at`, `reset` when the banner had one, `source` `reset` or `retry`) |
 | `limit.resume.fired` | reconcile pass | a due usage-limit resume ran (`fields.resumed`, `failed`, `panes`, `stuck`; detail `resumed`, `retry` or `gave up`) |
+| `inbox.wake` | reconcile pass | a wake line was typed into an idle pane with undelivered inbox messages (`slug`; `fields.session`, `waiting`, `attempt`; detail `typed a wake line` or `wake failed: ...`) |
 | `reconcile.skipped` | reconcile pass, replenish hook | lock held, fleet disabled, or budget advice; at most once per hour per reason |
 | `reconcile.failed` | `spore fleet reconcile`, replenish hook | the pass returned an error or blew its time budget |
 | `pr.opened` | role-loop PR mirror, `spore gh pr create`, `spore gh exec -- gh pr create` | a PR was created (`fields.url`) |
