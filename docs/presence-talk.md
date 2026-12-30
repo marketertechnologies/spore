@@ -60,6 +60,8 @@ After 2 minutes without a reply the page adds that the coordinator may be busy, 
 
 A talk message is not operator approval. Each one tells the coordinator that it is a question or a work request only, to refuse merges, pushes, releases, deletions, and secret or permission changes on its strength, and to ask you to confirm those in the terminal. The source `presence-talk` proves nothing: any local process can write to an inbox. The token protects the page, not the inbox.
 
+The session cookie is not tied to a port, because browsers share cookies across the ports of a host name. Another web server on `localhost` that you visit in the same browser receives `spore_talk`, and if it can reach the talk port it can use it to send messages and read the history. Do not visit a local server you do not trust in the browser you are logged in with; restarting `serve` ends every session.
+
 The same holds for replies. The conversation lives in spore's state dir, which sandboxed agents can write (that is how a reply gets there), so any agent on the host can read it, add a reply or edit it. Do not treat a reply on the page as proof of who wrote it, and do not put secrets in a message.
 
 ## Replying (the coordinator's side)
@@ -75,9 +77,11 @@ It needs no token and no settings, and works in a sandboxed pane. An unknown id 
 
 | Where | What |
 | --- | --- |
-| `~/.local/state/spore/presence/talk/messages/<id>/` | Each message and its replies. The page shows the newest 50. Nothing expires. |
+| `~/.local/state/spore/presence/talk/messages/<id>/` | Each message and its replies. The page shows the newest 50 per project. Nothing expires. |
 | `~/.local/state/spore/coordinator/<project>/inbox/` | The delivered envelopes, under `read/` once handled. |
 | The coordinator's agent transcript | Both sides, as part of the session, wherever the agent keeps its transcripts. |
+
+`serve` writes no message through a symlink inside spore's state dir: if a directory on the way has been replaced by one, sending fails and the reason is printed where `serve` runs.
 
 Delete the history with `rm -r ~/.local/state/spore/presence/talk`. Remove the envelopes with `grep -l '"source":"presence-talk"' ~/.local/state/spore/coordinator/*/inbox/read/*.json | xargs -r rm`. Transcripts follow the agent's own retention settings. With `XDG_STATE_HOME` set, the paths start there instead.
 

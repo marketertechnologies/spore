@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -474,6 +476,100 @@ func TestReplyRefusals(t *testing.T) {
 	}
 	if err := r.store.Reply(id, "r"); err == nil {
 		t.Error("reply past the cap accepted")
+	}
+}
+
+func TestHistoryLimitIsPerProject(t *testing.T) {
+	r := newRig(t)
+	r.login()
+	send := func(project, text string) string {
+		t.Helper()
+		r.now = r.now.Add(time.Second)
+		m, err := r.store.Send(project, r.inbox(project), text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m.ID
+	}
+	old := send("beta", "beta question")
+	for i := range historyLimit + 3 {
+		send("alpha", "alpha "+strconv.Itoa(i))
+	}
+	if err := r.store.Reply(old, "late answer"); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // the second pass reads projects from the cache
+		h := r.history()
+		if len(h) != historyLimit+1 || h[0].ID != old || len(h[0].Replies) != 1 {
+			t.Fatalf("%d messages, first %+v", len(h), h[0])
+		}
+		if h[1].Text != "alpha 3" || h[len(h)-1].Text != "alpha "+strconv.Itoa(historyLimit+2) {
+			t.Errorf("alpha kept %q to %q", h[1].Text, h[len(h)-1].Text)
+		}
+	}
+}
+
+func TestSendSucceedsWhenRecordUpdateFails(t *testing.T) {
+	r := newRig(t)
+	r.login()
+	writes := 0
+	writeMessageRecord = func(dir, name string, v any) error {
+		if writes++; writes > 1 {
+			return errors.New("disk full")
+		}
+		return writeRecord(dir, name, v)
+	}
+	t.Cleanup(func() { writeMessageRecord = writeRecord })
+	id := r.send("alpha", "once")
+	if len(r.inboxFiles("alpha")) != 1 {
+		t.Errorf("inbox: %v", r.inboxFiles("alpha"))
+	}
+	if h := r.history(); len(h) != 1 || h[0].ID != id || h[0].State != StateWaiting {
+		t.Errorf("history: %+v", h)
+	}
+}
+
+func TestSendRefusesSymlinks(t *testing.T) {
+	for name, link := range map[string]func(r *rig) string{
+		"store":           func(r *rig) string { return r.store.Dir },
+		"messages":        func(r *rig) string { return filepath.Join(r.store.Dir, "messages") },
+		"coordinator dir": func(r *rig) string { return r.dir },
+		"project":         func(r *rig) string { return filepath.Join(r.dir, "alpha") },
+		"inbox":           func(r *rig) string { return r.inbox("alpha") },
+		"inbox tmp":       func(r *rig) string { return filepath.Join(r.inbox("alpha"), ".tmp") },
+		"inbox of an overridden coordinator dir": func(r *rig) string {
+			r.dir = t.TempDir()
+			return r.inbox("alpha")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := t.TempDir()
+			r := &rig{t: t, dir: filepath.Join(state, "coordinator")}
+			r.store = &Store{Dir: filepath.Join(state, "presence", "talk"), Now: time.Now}
+			target := filepath.Join(t.TempDir(), "elsewhere")
+			// What the link points at looks just like what it replaces.
+			for _, d := range []string{filepath.Join(target, "alpha", "inbox"), filepath.Join(target, "inbox")} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			at := link(r)
+			if err := os.MkdirAll(filepath.Dir(at), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, at); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.store.Send("alpha", r.inbox("alpha"), "hi"); err == nil || !strings.Contains(err.Error(), "symlink") {
+				t.Errorf("Send: %v, want refusal", err)
+			}
+			_ = filepath.WalkDir(target, func(p string, d fs.DirEntry, _ error) error {
+				if !d.IsDir() {
+					t.Errorf("written through the link: %s", p)
+				}
+				return nil
+			})
+		})
 	}
 }
 

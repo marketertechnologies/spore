@@ -12,6 +12,10 @@
   let seen = null;
   let timer = 0;
   let recognizer = null;
+  let sending = false;
+  // Speech held back while the microphone is open, so it is not dictated
+  // into the draft.
+  let unsaid = [];
 
   function element(tag, className, content) {
     const e = document.createElement(tag);
@@ -61,7 +65,7 @@
       if (projects.includes(wanted)) select.value = wanted;
       rendered = "";
     }
-    $("send").disabled = !projects.length || recognizer !== null;
+    updateControls();
     $("connection").textContent = projects.length ? "" : "No coordinator has run on this host yet.";
   }
 
@@ -97,7 +101,17 @@
   }
 
   function say(content) {
-    if (synth) synth.speak(new SpeechSynthesisUtterance(content));
+    if (!synth) return;
+    if (recognizer) unsaid.push(content);
+    else synth.speak(new SpeechSynthesisUtterance(content));
+  }
+
+  // While a send is pending the draft is frozen: typing into it or
+  // dictating onto it would be erased, or sent twice.
+  function updateControls() {
+    $("send").disabled = sending || recognizer !== null || !$("project").value;
+    $("ptt").disabled = sending;
+    $("text").readOnly = sending;
   }
 
   function stateLabel(message) {
@@ -145,10 +159,11 @@
   $("compose").addEventListener("submit", async (event) => {
     event.preventDefault();
     const content = $("text").value.trim();
-    if (!content || recognizer) return;
+    if (!content || recognizer || sending) return;
     // Phones let a page speak only after it did so during a tap.
     if ($("speak").checked) say("");
-    $("send").disabled = true;
+    sending = true;
+    updateControls();
     $("status").textContent = "Sending";
     try {
       await api("/api/messages", { project: $("project").value, text: content });
@@ -159,7 +174,8 @@
       if (error.status === 401) return showLogin();
       $("status").textContent = "Not sent: " + error.message;
     } finally {
-      $("send").disabled = !$("project").value;
+      sending = false;
+      updateControls();
     }
   });
 
@@ -172,15 +188,19 @@
     $("speak").checked = localStorage.getItem("speak") === "yes";
     $("speak").addEventListener("change", () => {
       localStorage.setItem("speak", $("speak").checked ? "yes" : "no");
-      if ($("speak").checked) say("");
-      else synth.cancel();
+      if ($("speak").checked) {
+        say("");
+      } else {
+        unsaid = [];
+        synth.cancel();
+      }
     });
   } else {
     $("speak-label").hidden = true;
   }
 
   function startTalking() {
-    if (recognizer) return;
+    if (recognizer || sending) return;
     if (synth) synth.cancel();
     const before = $("text").value.trim();
     const current = new Recognition();
@@ -198,7 +218,8 @@
     current.onend = () => {
       recognizer = null;
       $("ptt").classList.remove("live");
-      $("send").disabled = !$("project").value;
+      updateControls();
+      unsaid.splice(0).forEach(say);
     };
     try {
       current.start();
@@ -209,7 +230,7 @@
     recognizer = current;
     $("status").textContent = "";
     $("ptt").classList.add("live");
-    $("send").disabled = true;
+    updateControls();
   }
 
   function stopTalking() {

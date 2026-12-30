@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"mime"
 	"net"
 	"net/http"
@@ -401,6 +402,7 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request) {
 	}
 	m, err := s.store.Send(names[i], s.inbox(names[i]), text)
 	if err != nil {
+		log.Printf("spore presence: cannot send: %v", err)
 		fail(w, http.StatusInternalServerError, "cannot send")
 		return
 	}

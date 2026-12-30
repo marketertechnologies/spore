@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -77,11 +79,18 @@ type Entry struct {
 }
 
 // Store keeps the conversation. Its dir is writable from sandboxed
-// panes (that is how replies arrive), so reads treat its content as
-// untrusted: no symlinks, no special files, bounded size.
+// panes (that is how replies arrive), and the server that reads and
+// writes it runs outside the sandbox: reads take no symlinks, special
+// files or unbounded content, and Send writes through no symlink.
 type Store struct {
+	// Dir is <spore state dir>/presence/talk.
 	Dir string
 	Now func() time.Time
+
+	mu sync.Mutex
+	// projects remembers each message's project, which never changes,
+	// so a poll does not reread the whole history.
+	projects map[string]string
 }
 
 // DefaultStore is <spore state dir>/presence/talk.
@@ -114,6 +123,11 @@ func (s *Store) Send(project, inboxDir, text string) (Message, error) {
 	}
 	m := Message{ID: fmt.Sprintf("%012x", now.UnixMilli()) + suffix, Project: project, Text: text, Sent: now}
 	dir := s.messageDir(m.ID)
+	for _, p := range []string{dir, filepath.Join(inboxDir, ".tmp")} {
+		if err := s.unlinked(p); err != nil {
+			return Message{}, err
+		}
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return Message{}, fmt.Errorf("talk: %w", err)
 	}
@@ -128,12 +142,50 @@ func (s *Store) Send(project, inboxDir, text string) (Message, error) {
 		return Message{}, fmt.Errorf("talk: write inbox: %w", err)
 	}
 	m.Inbox = name
-	return m, s.writeMessage(m)
+	// The coordinator has the message now: failing here would invite a
+	// second send of the same request.
+	if err := s.writeMessage(m); err != nil {
+		log.Printf("spore presence: message %s was sent, but its record was not updated: %v", m.ID, err)
+	}
+	return m, nil
+}
+
+// unlinked refuses a symlink anywhere in path below the spore state
+// dir, which a sandboxed agent can plant to steer this process's writes
+// somewhere it cannot write itself. A path outside the state dir (an
+// overridden coordinator state dir) is checked below that dir.
+func (s *Store) unlinked(path string) error {
+	root := filepath.Dir(filepath.Dir(s.Dir))
+	rel, err := filepath.Rel(root, path)
+	if err != nil || !filepath.IsLocal(rel) {
+		// path is <coordinator dir>/<project>/inbox/.tmp.
+		root = filepath.Dir(filepath.Dir(filepath.Dir(path)))
+		if rel, err = filepath.Rel(root, path); err != nil {
+			return fmt.Errorf("talk: %w", err)
+		}
+	}
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		root = filepath.Join(root, part)
+		fi, err := os.Lstat(root)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("talk: %w", err)
+		}
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("talk: %s is a symlink; not writing through it", root)
+		}
+	}
+	return nil
 }
 
 func (s *Store) writeMessage(m Message) error {
-	return writeRecord(s.messageDir(m.ID), "message.json", m)
+	return writeMessageRecord(s.messageDir(m.ID), "message.json", m)
 }
+
+// writeMessageRecord is a variable so tests can fail one write.
+var writeMessageRecord = writeRecord
 
 func writeRecord(dir, name string, v any) error {
 	b, err := json.Marshal(v)
@@ -247,9 +299,11 @@ func (s *Store) replies(id string) []Reply {
 	return out
 }
 
-// Recent returns the newest messages, oldest first. inboxOf maps a
-// project to its coordinator inbox; a project it does not know keeps
-// its history but has no delivery state to read.
+// Recent returns the newest messages of each project, oldest first.
+// The limit is per project so a busy one cannot push another's history,
+// and its late replies, off the page. inboxOf maps a project to its
+// coordinator inbox; a project it does not know keeps its history but
+// has no delivery state to read.
 func (s *Store) Recent(inboxOf func(project string) (string, bool)) ([]Entry, error) {
 	entries, err := os.ReadDir(filepath.Join(s.Dir, "messages"))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -266,22 +320,50 @@ func (s *Store) Recent(inboxOf func(project string) (string, bool)) ([]Entry, er
 	}
 	slices.Sort(ids)
 	out := []Entry{}
-	for _, id := range ids[max(0, len(ids)-historyLimit):] {
+	shown := map[string]int{}
+	for _, id := range slices.Backward(ids) {
+		project, ok := s.projectOf(id)
+		if !ok || shown[project] >= historyLimit {
+			continue
+		}
 		m, err := s.message(id)
 		if err != nil {
 			continue
 		}
-		e := Entry{ID: id, Project: m.Project, Text: m.Text, Sent: m.Sent, Replies: s.replies(id), State: StatePickedUp}
-		switch inbox, ok := inboxOf(m.Project); {
-		case len(e.Replies) > 0:
-			e.State = StateAnswered
-		case m.Inbox == "" || (ok && unread(inbox, m.Inbox)):
-			e.State = StateWaiting
-		}
-		e.Overdue = e.State != StateAnswered && s.Now().Sub(m.Sent) >= overdueAfter
-		out = append(out, e)
+		shown[project]++
+		out = append(out, s.entry(m, inboxOf))
 	}
+	slices.Reverse(out)
 	return out, nil
+}
+
+func (s *Store) projectOf(id string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p, ok := s.projects[id]; ok {
+		return p, true
+	}
+	m, err := s.message(id)
+	if err != nil {
+		return "", false
+	}
+	if s.projects == nil {
+		s.projects = map[string]string{}
+	}
+	s.projects[id] = m.Project
+	return m.Project, true
+}
+
+func (s *Store) entry(m Message, inboxOf func(project string) (string, bool)) Entry {
+	e := Entry{ID: m.ID, Project: m.Project, Text: m.Text, Sent: m.Sent, Replies: s.replies(m.ID), State: StatePickedUp}
+	switch inbox, ok := inboxOf(m.Project); {
+	case len(e.Replies) > 0:
+		e.State = StateAnswered
+	case m.Inbox == "" || (ok && unread(inbox, m.Inbox)):
+		e.State = StateWaiting
+	}
+	e.Overdue = e.State != StateAnswered && s.Now().Sub(m.Sent) >= overdueAfter
+	return e
 }
 
 // unread reports whether the envelope still waits in the inbox: at the
