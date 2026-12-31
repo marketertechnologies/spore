@@ -12,21 +12,31 @@ const credentialHelper = `!f() { test "$1" = get || return 0; echo username=x-ac
 
 // Env returns base with GH_TOKEN and GH_ENTERPRISE_TOKEN (which gh
 // reads instead for a GitHub Enterprise Server host) set to token,
-// and a git credential helper injected through GIT_CONFIG_COUNT /
-// GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n, so both `gh` and `git push`
-// over https act as the app. Existing GIT_CONFIG_* entries in base
-// are kept; ours are appended after them. The empty helper first
+// and a git credential helper added through AddConfig, so both `gh`
+// and `git push` over https act as the app. The empty helper first
 // clears any inherited helper (the operator's own gh or store
 // credentials).
 func Env(base []string, token string) []string {
 	out := make([]string, 0, len(base)+7)
-	count := 0
 	for _, kv := range base {
-		k, v, _ := strings.Cut(kv, "=")
-		switch k {
+		switch k, _, _ := strings.Cut(kv, "="); k {
 		case "GH_TOKEN", "GH_ENTERPRISE_TOKEN":
 			continue
-		case "GIT_CONFIG_COUNT":
+		}
+		out = append(out, kv)
+	}
+	out = append(out, "GH_TOKEN="+token, "GH_ENTERPRISE_TOKEN="+token)
+	return AddConfig(out, [2]string{"credential.helper", ""}, [2]string{"credential.helper", credentialHelper})
+}
+
+// AddConfig returns base with each key and value set through
+// GIT_CONFIG_COUNT / GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n, after any
+// entries base already carries. These outrank every config file.
+func AddConfig(base []string, pairs ...[2]string) []string {
+	out := make([]string, 0, len(base)+2*len(pairs)+1)
+	count := 0
+	for _, kv := range base {
+		if v, ok := strings.CutPrefix(kv, "GIT_CONFIG_COUNT="); ok {
 			if n, err := strconv.Atoi(v); err == nil && n > 0 {
 				count = n
 			}
@@ -34,16 +44,13 @@ func Env(base []string, token string) []string {
 		}
 		out = append(out, kv)
 	}
-	add := func(key, value string) {
+	for _, p := range pairs {
 		out = append(out,
-			fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", count, key),
-			fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", count, value))
+			fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", count, p[0]),
+			fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", count, p[1]))
 		count++
 	}
-	add("credential.helper", "")
-	add("credential.helper", credentialHelper)
-	out = append(out, "GH_TOKEN="+token, "GH_ENTERPRISE_TOKEN="+token, "GIT_CONFIG_COUNT="+strconv.Itoa(count))
-	return out
+	return append(out, "GIT_CONFIG_COUNT="+strconv.Itoa(count))
 }
 
 // CheckHTTPSRemote rejects a remote URL the app token cannot push to.

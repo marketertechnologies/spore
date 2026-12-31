@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/versality/spore/internal/ghapp"
 	"github.com/versality/spore/internal/redact"
 	"github.com/versality/spore/internal/task"
 )
@@ -108,34 +109,131 @@ func Fetch(project, dir, branch string, timeout time.Duration) error {
 	if out, err := exec.Command("git", "-C", dir, "rev-parse", "--verify", "--quiet", ref).Output(); err == nil {
 		have = strings.TrimSpace(string(out))
 	}
-	resp, body, err := Call(Request{Op: OpFetch, Project: project, Branch: branch, Have: have}, nil, timeout)
-	if err != nil {
+	bundle, err := fetchBundle(project, branch, have, timeout)
+	if err != nil || bundle == nil {
 		return err
 	}
-	if len(body) == 0 {
-		var d struct{ SHA string }
-		if json.Unmarshal(resp.Data, &d) == nil && d.SHA == have {
-			return nil
-		}
-		return fmt.Errorf("secrets broker: fetch returned no bundle")
+	retry := have != "" && Incomplete(dir)
+	err = importBundle(dir, ref, bundle, !retry)
+	if err == nil || !retry {
+		return err
 	}
+	// The bundle leaned on an object this repo lacks. With no Have the
+	// broker sends one that carries the branch's whole history.
+	if bundle, err = fetchBundle(project, branch, "", timeout); err != nil {
+		return err
+	}
+	return importBundle(dir, ref, bundle, true)
+}
+
+// fetchBundle asks for origin's branch, thin against have. A nil bundle
+// with no error means have is already the tip.
+func fetchBundle(project, branch, have string, timeout time.Duration) ([]byte, error) {
+	resp, body, err := Call(Request{Op: OpFetch, Project: project, Branch: branch, Have: have}, nil, timeout)
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > 0 {
+		return body, nil
+	}
+	var d struct{ SHA string }
+	if json.Unmarshal(resp.Data, &d) == nil && have != "" && d.SHA == have {
+		return nil, nil
+	}
+	return nil, fmt.Errorf("secrets broker: fetch returned no bundle")
+}
+
+// importBundle stores bundle's objects in the repo at dir and points
+// ref at the tip the bundle names for it. keep leaves a bundle that does
+// not unbundle on disk, so the command the error names can be rerun.
+func importBundle(dir, ref string, bundle []byte, keep bool) error {
 	tmp, err := os.CreateTemp("", "spore-fetch-*.bundle")
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(body); err != nil {
+	remove := true
+	defer func() {
+		if remove {
+			os.Remove(tmp.Name())
+		}
+	}()
+	if _, err := tmp.Write(bundle); err != nil {
 		tmp.Close()
 		return err
 	}
 	tmp.Close()
-	cmd := exec.Command("git", "-C", dir, "fetch", "--quiet", "--no-tags", tmp.Name(), "+"+ref+":"+ref)
-	var errb bytes.Buffer
-	cmd.Stderr = &errb
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("git fetch bundle: %v: %s", err, strings.TrimSpace(errb.String()))
+	// Not `git fetch <bundle>`: that reads the repo's fetch.* and
+	// submodule settings and can run programs they name.
+	out, err := gitNoHooks(dir, "bundle", "unbundle", tmp.Name())
+	if err != nil {
+		remove = !keep
+		return err
 	}
-	return nil
+	for _, line := range strings.Split(out, "\n") {
+		if tip, name, ok := strings.Cut(line, " "); ok && name == ref {
+			return SetRef(dir, ref, tip)
+		}
+	}
+	return fmt.Errorf("secrets broker: fetch bundle lacks %s", ref)
+}
+
+// Incomplete reports a partial or shallow repo at dir, which can lack
+// objects that its refs imply it has.
+func Incomplete(dir string) bool {
+	if exec.Command("git", "-C", dir, "config", "--get-regexp", `^(extensions\.partialclone|remote\..*\.promisor)$`).Run() == nil {
+		return true
+	}
+	out, _ := exec.Command("git", "-C", dir, "rev-parse", "--is-shallow-repository").Output()
+	return strings.TrimSpace(string(out)) == "true"
+}
+
+// HooksOff returns env plus git config that keeps every hook of the
+// repo at dir from running. Config hooks ignore core.hooksPath. The
+// event switch covers them from git 2.55; on 2.54 each one has to be
+// named. All of it goes in the environment because -c splits at the
+// first "=", which a hook name may hold.
+func HooksOff(dir string, env []string) ([]string, error) {
+	cmd := exec.Command("git", "-C", dir, "config", "-z", "--name-only", "--get-regexp", `^hook\..*\.(command|event)$`)
+	cmd.Env = env
+	out, err := cmd.Output()
+	var exit *exec.ExitError
+	// Exit 1 is git's "no such key".
+	if err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 1) {
+		return nil, fmt.Errorf("list the hooks of %s: %w", dir, err)
+	}
+	off := [][2]string{{"core.hooksPath", os.DevNull}, {"hook.reference-transaction.enabled", "false"}}
+	for _, key := range strings.Split(string(out), "\x00") {
+		if i := strings.LastIndex(key, "."); i > len("hook.") {
+			off = append(off, [2]string{key[:i] + ".enabled", "false"})
+		}
+	}
+	return ghapp.AddConfig(env, off...), nil
+}
+
+// SetRef points ref in the repo at dir at sha. spore gh runs outside
+// the agent sandbox, so no hook of the repo may run, and --no-deref
+// keeps a symref from carrying the write to another ref.
+func SetRef(dir, ref, sha string) error {
+	_, err := gitNoHooks(dir, "update-ref", "--no-deref", ref, sha)
+	return err
+}
+
+// gitNoHooks runs one local git command in dir with hooks off and no
+// lazy fetch, which would contact a remote the repo's config names.
+// git's stderr is not returned, as it can quote the repo's files.
+func gitNoHooks(dir string, args ...string) (string, error) {
+	env, err := HooksOff(dir, append(os.Environ(), "GIT_NO_LAZY_FETCH=1"))
+	if err != nil {
+		return "", err
+	}
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = env
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("git %s: %w (git's message is withheld, as it can quote the repo's files; run that command in %s to see it)", strings.Join(args, " "), err, dir)
+	}
+	return strings.TrimSpace(out.String()), nil
 }
 
 // GHRaw runs one gh call through the broker and returns its response

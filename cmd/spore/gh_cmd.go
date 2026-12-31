@@ -27,6 +27,7 @@ Usage:
   spore gh pr <verb> [args...]
   spore gh api <path> [args...]
   spore gh push <branch> [--force-with-lease=<sha>]
+  spore gh fetch <branch> [<branch>...]
   spore gh config [--set key=value ...]
   spore gh token
   spore gh exec -- <cmd> [args...]
@@ -43,6 +44,12 @@ Subcommands:
            origin as the app and set its upstream. A rewritten branch
            needs --force-with-lease=<sha>, the commit origin's branch
            is at; there is no bare force.
+  fetch    Update origin/<branch> in the cwd repo (worktrees too) from
+           origin as the app, e.g. spore gh fetch development before a
+           rebase. Tags and other branches are not fetched, and the
+           repo's hooks do not run. Branches are fetched in order; the
+           first that fails stops the rest. Behind the broker a branch
+           name is limited to letters, digits, . _ / -
   config   Print the host-side github.toml
            ($XDG_STATE_HOME/spore/<project>/github.toml, 0600). --set
            writes a key (repeatable); an empty value deletes it. Keys:
@@ -51,13 +58,13 @@ Subcommands:
            api_url.
   token    Print an installation token (cached host-side until ~5 min
            before expiry). For humans: run from an agent session, the
-           token lands in its transcript. Agents use pr, api and push
+           token lands in its transcript. Agents use pr, api, push and fetch
            instead, e.g. spore gh push <branch>.
   exec     Run <cmd> with GH_TOKEN set and a git credential helper
            injected, so gh and git push over https act as the app.
            Refuses when the cwd repo's origin is not https.
 
-On a host running the secrets broker, pr, api and push go through it
+On a host running the secrets broker, pr, api, push and fetch go through it
 and its allowlist applies: pr list|view|ready|edit|create --draft|
 comment|checks, api on the repo's own pulls and issues, a GET of a
 commit's CI status (commits/<sha>[/check-runs|check-suites|status|
@@ -95,6 +102,8 @@ func runGH(args []string) int {
 		code, err = runGHPassthrough(args[0], args[1:])
 	case "push":
 		code, err = runGHPush(args[1:])
+	case "fetch":
+		code, err = runGHFetch(args[1:])
 	default:
 		fmt.Fprintf(os.Stderr, "spore gh: unknown subcommand %q\n\n%s", args[0], ghUsage)
 		return 2
@@ -165,7 +174,7 @@ func runGHConfig(args []string) error {
 
 // errBrokered refuses token and exec on a host whose App key is held
 // by the secrets broker.
-var errBrokered = errors.New("the GitHub App key is held by the secrets broker on this host: push and act on PRs with the pr, api and push subcommands, which go through it (docs/secrets.md)")
+var errBrokered = errors.New("the GitHub App key is held by the secrets broker on this host: fetch, push and act on PRs with the fetch, push, pr and api subcommands, which go through it (docs/secrets.md)")
 
 func runGHToken(args []string) error {
 	if len(args) > 0 {

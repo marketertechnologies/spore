@@ -213,6 +213,9 @@ opens PRs.
   operator merges. A rewritten branch goes up with
   `spore gh push <branch> --force-with-lease=<sha>`, the commit
   origin's branch is at; there is no bare force.
+- Refresh a base before a rebase with `spore gh fetch <branch>`
+  (it updates `origin/<branch>`). A plain `git fetch` has no GitHub
+  credential.
 - Behind the broker, pushes are limited to the project's
   `push_branch` (default `^wt/...`) and gh to `pr
   list|view|ready|edit|create --draft|comment` and `api` on the

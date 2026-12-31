@@ -195,7 +195,10 @@ flow was turned on keep their old identity until respawned.
   host with the secrets broker they go through it and its allowlist
   (`docs/secrets.md`); elsewhere they run like `spore gh exec`
   around `git push -u origin <branch>` or `gh`. Push never
-  force-pushes without a lease. `--body-file <path>` (or `--input
+  force-pushes without a lease. `spore gh fetch <branch>...`
+  updates `origin/<branch>` in the cwd repo (through the broker,
+  or from an https origin on the app's host with the App token);
+  the repo's hooks do not run. `--body-file <path>` (or `--input
   <path>` for `api`) is read by spore itself, from the cwd repo or
   `$TMPDIR` only, and fed to gh on stdin. Run each call as one
   command: a redirect, pipe or `cd ... &&` chain keeps it in the
