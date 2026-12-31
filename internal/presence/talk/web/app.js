@@ -121,8 +121,8 @@
       answered: "Answered",
     }[message.state] || message.state;
     if (!message.overdue) return label;
-    return label + ". No answer after 2 minutes: the coordinator may be busy, waiting at a menu, " +
-      "or no longer reading its inbox until something is typed in its terminal.";
+    return label + ". No answer after 2 minutes: the coordinator may be busy or waiting at a menu. " +
+      "If it stays quiet, look at its terminal.";
   }
 
   function render() {

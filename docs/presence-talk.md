@@ -54,7 +54,7 @@ A message goes to the coordinator's inbox like any other. The inbox drains only 
 | Picked up from the inbox | It left the inbox. This does not prove the coordinator read it. |
 | Answered | A reply arrived. |
 
-After 2 minutes without a reply the page adds that the coordinator may be busy, waiting at a question menu (it does not read the inbox then), or no longer reading its inbox: an idle Claude Code session stops waking after about 9 wakes in a row with nothing typed in its pane, and the last message then counts as picked up without having been seen. Type something in the coordinator's terminal to get it going again.
+After 2 minutes without a reply the page adds that the coordinator may be busy or waiting at a question menu (it does not read the inbox then). An idle Claude Code session also stops waking after about 9 wakes in a row with nothing typed in its pane, and a message claimed past that point counts as picked up without having been seen. The fleet's reconcile pass types a wake line into such a pane once a message has waited 90 seconds (`docs/alerts.md`, "Wake limit"). If the coordinator stays quiet, look at its terminal: the pass does not run for a project the fleet does not reconcile, and never types over a menu or typed text.
 
 ## Authority
 

@@ -88,7 +88,7 @@ The notices above end in `tmux display-message` and the coordinator inbox, so no
    # kinds = ["login", "login-expiry", "usage-limit", "finished", "needs-you"]
    ```
 
-   `url` must be HTTPS (plain HTTP only for loopback). Without `kinds` every kind is sent. A group- or world-readable file is refused.
+   `XDG_CONFIG_HOME` does not move this file (it does move `talk.toml`, see `docs/presence-talk.md`). `url` must be HTTPS (plain HTTP only for loopback). Without `kinds` every kind is sent. A group- or world-readable file is refused.
 3. `spore presence notify --test` sends a test message.
 4. Run a pass every minute: `services.spore-fleet.presence.notify.enable = true`, or your own timer. It needs `claude` on `PATH` and must run outside the Claude Code sandbox, which hides the settings; inside it the command says so and fails.
 
@@ -99,7 +99,7 @@ The notices above end in `tmux display-message` and the coordinator inbox, so no
 | `login` | `spore: logged out of Claude, run /login` | the `login` claim, or `claude auth status --json` |
 | `login-expiry` | `spore: Claude login ends <time>, run /login` | `loginExpiresAt`, 7 and 2 days before |
 | `usage-limit` | `spore: usage limit reached, resets <time>` | the `usage-limit` claim; the time from the resume schedule, when known |
-| `finished` | `<project>: finished, <slug>` | `role.phase` done or `task.done`, one message for both |
+| `finished` | `<project>: finished, <slug>`, or `closed with unmerged commits, <slug>` after a forced done | `role.phase` done or `task.done`, one message for both |
 | `needs-you` | `<project>: needs you, <slug> escalated` or `keeps crashing`, or `coordinator keeps crashing` | escalation (`role.phase`, `state/escalated-*`), `*.crashloop` events, the `coordinator-crash@<project>` claim |
 
 The text is a fixed template plus the project, the slug and a parsed time. Event text, code, paths, tokens and email addresses never leave the host; project and slug are cut to 48 characters and scrubbed.
@@ -110,7 +110,7 @@ The text is a fixed template plus the project, the slug and a parsed time. Event
 - The first run records the current position of every ledger and escalation marker and sends no history. A claim or a logged-out state that is live then is sent.
 - After a long stop, ledger events and escalation markers older than 7 days are not sent.
 - What happens while a kind is left out of `kinds` is not sent after it is added back. A claim, logged-out state or login-expiry window that is still live then is current state and is sent.
-- A failed send is not recorded and is retried on the next pass; a pass stops at its first failure. Send timeout is 10 seconds, redirects are not followed, and errors never name the URL, topic or token. Undelivered ledger messages are dropped after 7 days. A state (claim, marker, login) that ends before it could be sent is not sent.
+- A failed send is not recorded and is retried on the next pass; a pass stops at its first failure. Send timeout is 10 seconds, redirects are not followed, and errors never name the URL, topic or token. Undelivered ledger messages are dropped after 7 days. The usage-limit and login messages are not queued: one whose claim or logged-out state ends before it could be sent is not sent. Finished tasks, escalations and crashes read from the ledger are queued, so they are still sent after they are over.
 - A project whose files cannot be read is reported on stderr and the command exits non-zero after sending the rest.
 - `--dry-run` prints what a pass would send and records nothing.
 
