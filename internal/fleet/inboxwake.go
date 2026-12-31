@@ -13,6 +13,7 @@ import (
 
 	"github.com/versality/spore/internal/callbudget"
 	"github.com/versality/spore/internal/events"
+	"github.com/versality/spore/internal/statefile"
 	"github.com/versality/spore/internal/task"
 )
 
@@ -113,12 +114,13 @@ func wakeStuckInbox(projectRoot, session, slug string, res *Result) error {
 	}
 	unclaimed, claimed := stuckMessages(inbox, state.Started, now)
 
-	dir, err := fleetStateDir(projectRoot, "inbox-wake")
+	dir, err := inboxWakeDir(projectRoot)
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(dir, slug+".json")
-	rec := loadInboxWake(path)
+	defer dir.Close()
+	name := slug + ".json"
+	rec := loadInboxWake(dir, name)
 	files := unclaimed
 	for _, f := range claimed {
 		if rec.Tries[f] < inboxWakeQuick {
@@ -153,7 +155,7 @@ func wakeStuckInbox(projectRoot, session, slug string, res *Result) error {
 	rec = inboxWakeRecord{Files: files, Last: now, Count: rec.Count + 1, Tries: tries}
 	// Saved before typing: a pass that dies mid-send must not type
 	// again on the next tick.
-	if err := saveInboxWake(path, rec); err != nil {
+	if err := saveInboxWake(dir, name, rec); err != nil {
 		return err
 	}
 	send, detail := resumeSend, "typed a wake line"
@@ -168,7 +170,7 @@ func wakeStuckInbox(projectRoot, session, slug string, res *Result) error {
 		detail = "wake failed: " + err.Error()
 	case !delivered:
 		// The input box went away before anything was typed.
-		return saveInboxWake(path, prev)
+		return saveInboxWake(dir, name, prev)
 	}
 	task.RecordEvent(projectRoot, events.Event{Kind: events.InboxWake, Slug: slug, Detail: detail, Fields: map[string]string{
 		"session": session,
@@ -216,24 +218,32 @@ func jsonFiles(dir string) []os.DirEntry {
 	})
 }
 
-func loadInboxWake(path string) inboxWakeRecord {
+// inboxWakeDir is <project state dir>/fleet/inbox-wake. Agents can
+// write there and the reconcile pass runs outside their sandbox.
+func inboxWakeDir(projectRoot string) (*os.Root, error) {
+	state, err := task.StateDirForProject(projectRoot)
+	if err != nil {
+		return nil, err
+	}
+	return statefile.Make(filepath.Dir(state), 0o755, filepath.Base(state), "fleet", "inbox-wake")
+}
+
+// loadInboxWake reads a missing, damaged or planted record as empty;
+// the next save replaces it.
+func loadInboxWake(dir *os.Root, name string) inboxWakeRecord {
 	var rec inboxWakeRecord
-	if b, err := os.ReadFile(path); err == nil && json.Unmarshal(b, &rec) != nil {
+	if b, err := statefile.Read(dir, name, 1<<20); err == nil && json.Unmarshal(b, &rec) != nil {
 		return inboxWakeRecord{}
 	}
 	return rec
 }
 
-func saveInboxWake(path string, rec inboxWakeRecord) error {
+func saveInboxWake(dir *os.Root, name string, rec inboxWakeRecord) error {
 	b, err := json.Marshal(rec)
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return statefile.Write(dir, name, b, 0o600)
 }
 
 // stoppedByAccount reports a pane whose StopFailure hook recorded a

@@ -552,3 +552,55 @@ func TestInboxWake_RealPane(t *testing.T) {
 		t.Errorf("pane read %q, %v", b, err)
 	}
 }
+
+// Agents can write the dir the wake record is in, and the pass runs
+// outside their sandbox.
+func TestInboxWake_PlantedLinksAreNotWrittenThrough(t *testing.T) {
+	root, s := wakeFixture(t)
+	s.screens[coordSession] = []string{boxScreen(doneAbove, boxBlank, idleFooter)}
+	writeAged(t, inboxOf(t, root, coordSession), "001.json", s.now.Add(-2*time.Minute))
+	state, err := task.StateDirForProject(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := filepath.Join(state, "fleet", "inbox-wake", "coordinator.json")
+	victim := filepath.Join(t.TempDir(), "victim")
+	writeAged(t, filepath.Dir(victim), "victim", s.now)
+	before, err := os.ReadFile(victim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(record), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{record, record + ".tmp"} {
+		if err := os.Symlink(victim, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.pass(t, root, coordSession)
+	if len(s.sent) != 1 {
+		t.Fatalf("sent %v, want a wake", s.sent)
+	}
+	if after, err := os.ReadFile(victim); err != nil || string(after) != string(before) {
+		t.Errorf("victim overwritten: %q, %v", after, err)
+	}
+	if fi, err := os.Lstat(record); err != nil || !fi.Mode().IsRegular() {
+		t.Errorf("record not replaced: %v, %v", fi, err)
+	}
+
+	// A linked record dir is refused, and nothing typed.
+	elsewhere := t.TempDir()
+	if err := os.RemoveAll(filepath.Dir(record)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, filepath.Dir(record)); err != nil {
+		t.Fatal(err)
+	}
+	var res Result
+	s.now = s.now.Add(inboxWakeSlow)
+	wakeStuckInboxes(root, []string{coordSession}, &res)
+	if left, _ := os.ReadDir(elsewhere); len(left) != 0 || len(s.sent) != 1 || len(res.Warnings) != 1 {
+		t.Errorf("linked dir: wrote %v, sent %v, warnings %v", left, s.sent, res.Warnings)
+	}
+}

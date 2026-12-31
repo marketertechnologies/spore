@@ -42,6 +42,35 @@ const (
 	textLoggedOut = "spore: logged out of Claude, run /login"
 )
 
+// Templates of the ledger messages, the ones queued in the record.
+const (
+	tmplFinished         = "finished"
+	tmplClosedUnmerged   = "closed-unmerged"
+	tmplEscalated        = "escalated"
+	tmplCrashLoop        = "crash-loop"
+	tmplCoordinatorCrash = "coordinator-crash"
+)
+
+var templates = map[string]struct {
+	kind string
+	text func(project, slug string) string
+}{
+	tmplFinished:         {KindFinished, textFinished},
+	tmplClosedUnmerged:   {KindFinished, textClosedUnmerged},
+	tmplEscalated:        {KindNeedsYou, textEscalated},
+	tmplCrashLoop:        {KindNeedsYou, textCrashLoop},
+	tmplCoordinatorCrash: {KindNeedsYou, func(project, _ string) string { return textCoordinatorCrash(project) }},
+}
+
+// render sets Kind and Text from the template, false when m names none.
+func (m *message) render() bool {
+	t, ok := templates[m.Tmpl]
+	if ok {
+		m.Kind, m.Text = t.kind, t.text(m.Project, m.Slug)
+	}
+	return ok
+}
+
 func textLoginExpiry(at time.Time) string {
 	return "spore: Claude login ends " + hooks.FormatResumeTime(at) + ", run /login"
 }

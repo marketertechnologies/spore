@@ -108,7 +108,7 @@ The text is a fixed template plus the project, the slug and a parsed time. Event
 
 ### Behavior
 
-- Each incident is sent once. The sender keeps its own record in `<state dir>/spore/presence/notify.json`, because claims are released after a later successful turn; a claim released and raised again is a new incident.
+- Each incident is sent once. The sender keeps its own record in `<state dir>/spore/presence/notify.json`, because claims are released after a later successful turn; a claim released and raised again is a new incident. Agents can write that dir while the sender runs outside their sandbox, so the record holds no message text (it is rebuilt from the fixed templates), no symlinked file or dir there is followed, and a record that is not a plain file of sane size is set aside as `notify.json.corrupt`.
 - The first run records the current position of every ledger and escalation marker and sends no history. A claim or a logged-out state that is live then is sent.
 - After a long stop, ledger events and escalation markers older than 7 days are not sent.
 - What happens while a kind is left out of `kinds` is not sent after it is added back. A claim, logged-out state or login-expiry window that is still live then is current state and is sent.

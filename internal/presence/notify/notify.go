@@ -232,15 +232,18 @@ func (p *pass) event(project string, e events.Event) {
 	stale := p.now.Sub(e.TS) > outboxMaxAge
 	id := project + "/" + e.Slug
 	finished := prefixFinished + id
-	queue := func(key, kind, text string) {
-		if _, ok := p.rec.Sent[key]; ok || stale || !p.cfg.Enabled(kind) {
+	queue := func(key, tmpl string) {
+		// Cleaned here too, so the record holds nothing a text would not.
+		m := message{Key: key, Tmpl: tmpl, Project: clean(project), Slug: clean(e.Slug), At: p.now}
+		m.render()
+		if _, ok := p.rec.Sent[key]; ok || stale || !p.cfg.Enabled(m.Kind) {
 			return
 		}
-		if m := p.rec.queued(key); m != nil {
-			m.Text, m.Ended, m.At = text, false, p.now
+		if held := p.rec.queued(key); held != nil {
+			*held = m
 			return
 		}
-		p.rec.Outbox = append(p.rec.Outbox, message{Key: key, Kind: kind, Text: text, At: p.now})
+		p.rec.Outbox = append(p.rec.Outbox, m)
 	}
 	// forget lets a task that moved on raise the same incident again.
 	forget := func() {
@@ -266,27 +269,27 @@ func (p *pass) event(project string, e events.Event) {
 		p.rec.end(finished)
 		forget()
 	case events.TaskDone:
-		text := textFinished(project, e.Slug)
+		tmpl := tmplFinished
 		if e.Fields["unmerged_discarded"] != "" {
-			text = textClosedUnmerged(project, e.Slug)
+			tmpl = tmplClosedUnmerged
 		}
-		queue(finished, KindFinished, text)
+		queue(finished, tmpl)
 	case events.RolePhase:
 		switch e.Detail {
 		case string(fleet.PhaseDone):
 			forget()
-			queue(finished, KindFinished, textFinished(project, e.Slug))
+			queue(finished, tmplFinished)
 		case string(fleet.PhaseEscalated):
 			p.rec.end(finished)
 			key := prefixEscalated + id + "/" + e.Fields["reviewer"] + "-" + e.Fields["reviewer_round"]
-			queue(key, KindNeedsYou, textEscalated(project, e.Slug))
+			queue(key, tmplEscalated)
 		default:
 			p.rec.end(finished)
 			forget()
 		}
 	case events.WorkerCrashLoop, events.RoleCrashLoop:
 		key := "crashloop/" + id + "/" + e.Fields["role"] + "/" + stamp
-		queue(key, KindNeedsYou, textCrashLoop(project, e.Slug))
+		queue(key, tmplCrashLoop)
 	case events.CoordinatorCrash:
 		key := prefixCrash + project
 		// The claim is written just before the event, so an event well
@@ -296,7 +299,7 @@ func (p *pass) event(project string, e events.Event) {
 				delete(p.rec.Sent, key)
 			}
 		}
-		queue(key, KindNeedsYou, textCoordinatorCrash(project))
+		queue(key, tmplCoordinatorCrash)
 	}
 }
 

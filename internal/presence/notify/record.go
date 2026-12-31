@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/versality/spore/internal/events"
+	"github.com/versality/spore/internal/statefile"
 )
 
 // record is the sender's own memory. Claims are released after a later
@@ -33,11 +34,16 @@ type sentEntry struct {
 }
 
 type message struct {
-	Key  string    `json:"key"`
-	Kind string    `json:"kind"`
-	ID   string    `json:"id,omitempty"`
-	Text string    `json:"text"`
-	At   time.Time `json:"at"`
+	Key string `json:"key"`
+	// Kind and Text are never read back: agents can write the record,
+	// so an outbox entry holds only what render builds them from.
+	Kind    string    `json:"-"`
+	Text    string    `json:"-"`
+	Tmpl    string    `json:"tmpl,omitempty"`
+	Project string    `json:"project,omitempty"`
+	Slug    string    `json:"slug,omitempty"`
+	ID      string    `json:"id,omitempty"`
+	At      time.Time `json:"at"`
 	// Ended is a queued message whose incident is over: it is still
 	// delivered, but must not dedupe the next one.
 	Ended bool `json:"ended,omitempty"`
@@ -51,6 +57,8 @@ const (
 	recordFile    = "notify.json"
 	recordLock    = "notify.lock"
 	recordCorrupt = "notify.json.corrupt"
+	// maxRecordSize is well past what the bounds above can fill.
+	maxRecordSize = 8 << 20
 )
 
 // stateDir is <state dir>/spore/presence.
@@ -65,14 +73,12 @@ func stateDir() (string, error) {
 // lockRecord keeps two passes from sending the same message. ok is
 // false when another pass holds the lock.
 func lockRecord(dir string) (unlock func(), ok bool, err error) {
-	// The parent is the ledgers' state dir, with their mode.
-	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+	root, err := makeStateDir(dir)
+	if err != nil {
 		return nil, false, err
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, false, err
-	}
-	f, err := os.OpenFile(filepath.Join(dir, recordLock), os.O_CREATE|os.O_RDWR, 0o600)
+	defer root.Close()
+	f, err := statefile.OpenLock(root, recordLock)
 	if err != nil {
 		return nil, false, err
 	}
@@ -89,25 +95,38 @@ func lockRecord(dir string) (unlock func(), ok bool, err error) {
 	}, true, nil
 }
 
+// makeStateDir opens dir, creating it. Its parent is the ledgers'
+// state dir.
+func makeStateDir(dir string) (*os.Root, error) {
+	return statefile.Make(filepath.Dir(dir), 0o700, filepath.Base(dir))
+}
+
 var errCorrupt = errors.New("the sent record was corrupt: starting over (no history is sent)")
 
 // loadRecord returns the record and whether this is a first run. A
-// corrupt one is set aside (kept when readOnly) and reported through
-// errCorrupt, with a fresh record.
+// corrupt or planted one is set aside (kept when readOnly) and reported
+// through errCorrupt, with a fresh record.
 func loadRecord(dir string, readOnly bool) (*record, bool, error) {
 	fresh := &record{Cursors: map[string]cursor{}, Sent: map[string]sentEntry{}}
-	path := filepath.Join(dir, recordFile)
-	b, err := os.ReadFile(path)
+	root, err := statefile.Open(filepath.Dir(dir), filepath.Base(dir))
 	if errors.Is(err, fs.ErrNotExist) {
 		return fresh, true, nil
 	}
 	if err != nil {
 		return nil, false, err
 	}
+	defer root.Close()
+	b, err := statefile.Read(root, recordFile, maxRecordSize)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fresh, true, nil
+	}
+	if err != nil && !errors.Is(err, statefile.ErrUnsafe) {
+		return nil, false, err
+	}
 	r := &record{}
-	if json.Unmarshal(b, r) != nil || r.Started.IsZero() {
+	if err != nil || json.Unmarshal(b, r) != nil || r.Started.IsZero() {
 		if !readOnly {
-			if err := os.Rename(path, filepath.Join(dir, recordCorrupt)); err != nil {
+			if err := root.Rename(recordFile, recordCorrupt); err != nil {
 				return nil, false, err
 			}
 		}
@@ -116,9 +135,21 @@ func loadRecord(dir string, readOnly bool) (*record, bool, error) {
 	if r.Cursors == nil {
 		r.Cursors = map[string]cursor{}
 	}
+	for project, c := range r.Cursors {
+		if c.Off < 0 {
+			delete(r.Cursors, project)
+		}
+	}
 	if r.Sent == nil {
 		r.Sent = map[string]sentEntry{}
 	}
+	var queued []message
+	for _, m := range r.Outbox {
+		if m.render() {
+			queued = append(queued, m)
+		}
+	}
+	r.Outbox = queued
 	return r, false, nil
 }
 
@@ -127,11 +158,12 @@ func (r *record) save(dir string) error {
 	if err != nil {
 		return err
 	}
-	tmp := filepath.Join(dir, recordFile+".tmp")
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	root, err := makeStateDir(dir)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, filepath.Join(dir, recordFile))
+	defer root.Close()
+	return statefile.Write(root, recordFile, b, 0o600)
 }
 
 // queued returns the undelivered message for key, nil when none.
