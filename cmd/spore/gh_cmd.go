@@ -48,7 +48,8 @@ Subcommands:
            origin as the app, e.g. spore gh fetch development before a
            rebase. Tags and other branches are not fetched, and the
            repo's hooks do not run. Branches are fetched in order; the
-           first that fails stops the rest.
+           first that fails stops the rest. Behind the broker a branch
+           name is limited to letters, digits, . _ / -
   config   Print the host-side github.toml
            ($XDG_STATE_HOME/spore/<project>/github.toml, 0600). --set
            writes a key (repeatable); an empty value deletes it. Keys:

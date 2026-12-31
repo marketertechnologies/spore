@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -88,6 +89,10 @@ var fetchTmpRoot = "/tmp"
 // while the App token is in the environment. The token goes only to an
 // https origin on the app's own host.
 func appFetcher(dir string) (func(branch string) error, func(), error) {
+	// First: on a broker host with the socket down, that is the fault.
+	if err := ghapp.CheckBrokerHost(); err != nil {
+		return nil, nil, err
+	}
 	read := func(args ...string) (string, error) {
 		out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).Output()
 		return strings.TrimSpace(string(out)), err
@@ -109,7 +114,11 @@ func appFetcher(dir string) (func(branch string) error, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	env, err := ghapp.FetchEnv(context.Background(), root, origin, os.Environ())
+	base, err := ownRepoEnv(os.Environ())
+	if err != nil {
+		return nil, nil, err
+	}
+	env, err := ghapp.FetchEnv(context.Background(), root, origin, base)
 	switch {
 	case errors.Is(err, task.ErrNoFetchAuth):
 		return nil, nil, fmt.Errorf("no GitHub App credentials for %s: set them up (spore gh config), and origin must be on the app's host", origin)
@@ -131,11 +140,12 @@ func appFetcher(dir string) (func(branch string) error, func(), error) {
 		return nil, nil, err
 	}
 	cleanup := func() { os.RemoveAll(tmp) }
-	if err := initFetchRepo(tmp, origin, shallow, secrets.Incomplete(dir)); err != nil {
+	if err := initFetchRepo(base, tmp, origin, shallow, secrets.Incomplete(dir)); err != nil {
 		cleanup()
 		return nil, nil, err
 	}
-	env, err = secrets.HooksOff(tmp, append(env, "GIT_DIR="+tmp, "GIT_OBJECT_DIRECTORY="+objects, "GIT_TERMINAL_PROMPT=0"))
+	// LC_ALL=C: originSays reads git's English.
+	env, err = secrets.HooksOff(tmp, append(env, "GIT_DIR="+tmp, "GIT_OBJECT_DIRECTORY="+objects, "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"))
 	if err != nil {
 		cleanup()
 		return nil, nil, err
@@ -223,13 +233,38 @@ func readShallow(path string) ([]byte, error) {
 	return b, nil
 }
 
+// ownRepoEnv is env without the variables that tell git where a repo
+// is. git exports some to hooks, and they outrank -C and the throwaway
+// repo's own files. Config passed in the environment stays.
+func ownRepoEnv(env []string) ([]string, error) {
+	out, err := exec.Command("git", "rev-parse", "--local-env-vars").Output()
+	if err != nil {
+		return nil, fmt.Errorf("git rev-parse --local-env-vars: %w", err)
+	}
+	drop := slices.DeleteFunc(strings.Fields(string(out)), func(name string) bool {
+		return name == "GIT_CONFIG_COUNT" || name == "GIT_CONFIG_PARAMETERS"
+	})
+	return slices.DeleteFunc(slices.Clone(env), func(kv string) bool {
+		name, _, _ := strings.Cut(kv, "=")
+		return slices.Contains(drop, name)
+	}), nil
+}
+
 // initFetchRepo makes the throwaway repo at tmp that fetches origin. It
 // takes over dir's shallow boundary. For an incomplete dir, origin is a
 // promisor here, so git can get a delta base that dir lacks, with the
 // App token and this repo's config.
-func initFetchRepo(tmp, origin, shallow string, incomplete bool) error {
-	if out, err := exec.Command("git", "init", "--quiet", "--bare", tmp).CombinedOutput(); err != nil {
-		return fmt.Errorf("git init: %v: %s", err, out)
+func initFetchRepo(env []string, tmp, origin, shallow string, incomplete bool) error {
+	run := func(args ...string) error {
+		cmd := exec.Command("git", args...)
+		cmd.Env = env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("git %s: %v: %s", args[0], err, out)
+		}
+		return nil
+	}
+	if err := run("init", "--quiet", "--bare", tmp); err != nil {
+		return err
 	}
 	b, err := readShallow(shallow)
 	if err != nil {
@@ -250,8 +285,8 @@ func initFetchRepo(tmp, origin, shallow string, incomplete bool) error {
 			[2]string{"remote.origin.promisor", "true"})
 	}
 	for _, kv := range config {
-		if out, err := exec.Command("git", "-C", tmp, "config", kv[0], kv[1]).CombinedOutput(); err != nil {
-			return fmt.Errorf("git config %s: %v: %s", kv[0], err, out)
+		if err := run("config", "--file", filepath.Join(tmp, "config"), kv[0], kv[1]); err != nil {
+			return err
 		}
 	}
 	return nil

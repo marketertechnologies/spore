@@ -113,8 +113,9 @@ func Fetch(project, dir, branch string, timeout time.Duration) error {
 	if err != nil || bundle == nil {
 		return err
 	}
-	err = importBundle(dir, ref, bundle)
-	if err == nil || have == "" || !Incomplete(dir) {
+	retry := have != "" && Incomplete(dir)
+	err = importBundle(dir, ref, bundle, !retry)
+	if err == nil || !retry {
 		return err
 	}
 	// The bundle leaned on an object this repo lacks. With no Have the
@@ -122,7 +123,7 @@ func Fetch(project, dir, branch string, timeout time.Duration) error {
 	if bundle, err = fetchBundle(project, branch, "", timeout); err != nil {
 		return err
 	}
-	return importBundle(dir, ref, bundle)
+	return importBundle(dir, ref, bundle, true)
 }
 
 // fetchBundle asks for origin's branch, thin against have. A nil bundle
@@ -143,13 +144,19 @@ func fetchBundle(project, branch, have string, timeout time.Duration) ([]byte, e
 }
 
 // importBundle stores bundle's objects in the repo at dir and points
-// ref at the tip the bundle names for it.
-func importBundle(dir, ref string, bundle []byte) error {
+// ref at the tip the bundle names for it. keep leaves a bundle that does
+// not unbundle on disk, so the command the error names can be rerun.
+func importBundle(dir, ref string, bundle []byte, keep bool) error {
 	tmp, err := os.CreateTemp("", "spore-fetch-*.bundle")
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name())
+	remove := true
+	defer func() {
+		if remove {
+			os.Remove(tmp.Name())
+		}
+	}()
 	if _, err := tmp.Write(bundle); err != nil {
 		tmp.Close()
 		return err
@@ -159,6 +166,7 @@ func importBundle(dir, ref string, bundle []byte) error {
 	// submodule settings and can run programs they name.
 	out, err := gitNoHooks(dir, "bundle", "unbundle", tmp.Name())
 	if err != nil {
+		remove = !keep
 		return err
 	}
 	for _, line := range strings.Split(out, "\n") {
@@ -223,7 +231,7 @@ func gitNoHooks(dir string, args ...string) (string, error) {
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("git %s: %w (git's message is withheld; run git in %s to see what is wrong)", args[0], err, dir)
+		return "", fmt.Errorf("git %s: %w (git's message is withheld, as it can quote the repo's files; run that command in %s to see it)", strings.Join(args, " "), err, dir)
 	}
 	return strings.TrimSpace(out.String()), nil
 }

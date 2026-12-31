@@ -8,9 +8,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/versality/spore/internal/ghapp"
 )
 
 // fetchOrigin is a local stand-in for origin: a bare repo with main and
@@ -239,6 +242,8 @@ func checkIncompleteClone(t *testing.T, root string, o *fetchOrigin, filter stri
 	o.bigFile("one\n")
 	o.bigFile("two\n")
 	incompleteClone(t, root, o, filter)
+	bundles := t.TempDir()
+	t.Setenv("TMPDIR", bundles)
 	for _, change := range []string{"three\n", "four\n"} {
 		want := o.bigFile(change)
 		code, _, errOut := runFetchCLI(t, "main")
@@ -253,6 +258,110 @@ func checkIncompleteClone(t *testing.T, root string, o *fetchOrigin, filter stri
 			t.Fatalf("%s: new content absent: %v %s", filter, err, out)
 		}
 	}
+	// A bundle that was asked for again is not kept.
+	if left, err := filepath.Glob(filepath.Join(bundles, "*.bundle")); err != nil || len(left) != 0 {
+		t.Fatalf("%s: bundles left behind: %v %v", filter, left, err)
+	}
+}
+
+// git exports GIT_DIR to hooks in a linked worktree. Without a broker
+// the throwaway repo must still be the one configured and fetched into.
+func TestGHFetchAsAppUnderGitHook(t *testing.T) {
+	root, url, o := appFetchProject(t)
+	o.advance("main")
+	if code, _, errOut := runFetchCLI(t, "main"); code != 0 {
+		t.Fatalf("first fetch: exit %d, stderr %q", code, errOut)
+	}
+	gitOut(t, root, "update-ref", "refs/heads/seed", "refs/remotes/origin/main")
+	wt := filepath.Join(t.TempDir(), "wt")
+	gitOut(t, root, "worktree", "add", "-q", wt, "seed")
+	// Read only from the real repo's config, this would break the fetch.
+	gitOut(t, root, "config", "url.https://127.0.0.1:1/.insteadOf", url)
+	config := filepath.Join(root, ".git", "config")
+	before, err := os.ReadFile(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, env := range []map[string]string{
+		{"GIT_DIR": filepath.Join(root, ".git", "worktrees", "wt"), "GIT_INDEX_FILE": filepath.Join(root, ".git", "worktrees", "wt", "index")},
+		{"GIT_DIR": filepath.Join(root, ".git")},
+		{"GIT_COMMON_DIR": filepath.Join(root, ".git"), "GIT_DIR": filepath.Join(root, ".git")},
+	} {
+		want := o.advance("main")
+		t.Run("", func(t *testing.T) {
+			t.Chdir(wt)
+			for k, v := range env {
+				t.Setenv(k, v)
+			}
+			if code, _, errOut := runFetchCLI(t, "main"); code != 0 {
+				t.Fatalf("%v: exit %d, stderr %q", env, code, errOut)
+			}
+		})
+		if got := trackingTip(t, root, "main"); got != want {
+			t.Fatalf("%v: origin/main at %s, want %s", env, got, want)
+		}
+		if after, err := os.ReadFile(config); err != nil || string(after) != string(before) {
+			t.Fatalf("%v: the repo's config changed (%v):\n%s", env, err, after)
+		}
+	}
+}
+
+// originSays reads git's English, so git must speak it.
+func TestGHFetchAsAppRunsGitUntranslated(t *testing.T) {
+	_, _, o := appFetchProject(t)
+	o.advance("main")
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeBin(t, "git", `for a; do
+  if [ "$a" = fetch ] && [ "$LC_ALL" != C ]; then echo "fatal: translated" >&2; exit 1; fi
+done
+exec `+realGit+` "$@"
+`)
+	t.Setenv("LC_ALL", "de_DE.UTF-8")
+	if code, _, errOut := runFetchCLI(t, "main"); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+}
+
+// On a broker host with the socket down, that is the fault to report,
+// not the shape of origin.
+func TestGHFetchBrokerSocketDown(t *testing.T) {
+	root := ghTestProject(t)
+	gitOut(t, root, "init", "-q")
+	gitOut(t, root, "remote", "add", "origin", "git@example.invalid:acme/proj.git")
+	marker := filepath.Join(t.TempDir(), "secrets-broker.json")
+	if err := os.WriteFile(marker, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prev := ghapp.BrokerHostMarker
+	ghapp.BrokerHostMarker = marker
+	t.Cleanup(func() { ghapp.BrokerHostMarker = prev })
+	code, _, errOut := runFetchCLI(t, "main")
+	if code != 1 || !strings.Contains(errOut, "broker socket is unreachable") || strings.Contains(errOut, "not https") {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+}
+
+// A bundle that does not import is kept, so the named command reruns.
+func TestGHFetchKeepsAFailedBundle(t *testing.T) {
+	root, o := brokerFetchProject(t)
+	next, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeBin(t, "git", `for a; do [ "$a" = unbundle ] && exit 1; done
+exec `+next+` "$@"
+`)
+	t.Setenv("TMPDIR", t.TempDir())
+	o.advance("main")
+	code, _, errOut := runFetchCLI(t, "main")
+	m := regexp.MustCompile(`git bundle unbundle (\S+\.bundle):`).FindStringSubmatch(errOut)
+	if code != 1 || m == nil {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+	gitOut(t, root, "bundle", "verify", "--quiet", m[1])
 }
 
 func TestGHFetchIncompleteClone(t *testing.T) {
