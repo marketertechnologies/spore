@@ -172,7 +172,7 @@ func checkFetches(t *testing.T, root string, o *fetchOrigin) {
 	mainTip, devTip = o.advance("main"), o.advance("development")
 	before := trackingTip(t, root, "development")
 	code, out, errOut = runFetchCLI(t, "main", "absent", "development")
-	if code != 1 || !strings.Contains(errOut, "fetch absent:") || !strings.Contains(out, "origin/main at "+mainTip[:12]) {
+	if code != 1 || !strings.Contains(errOut, "fetch absent:") || !strings.Contains(errOut, "couldn't find remote ref") || !strings.Contains(out, "origin/main at "+mainTip[:12]) {
 		t.Fatalf("partial failure: exit %d, stdout %q, stderr %q", code, out, errOut)
 	}
 	if trackingTip(t, root, "main") != mainTip || trackingTip(t, root, "development") != before {
@@ -362,6 +362,86 @@ func TestGHFetchThroughBrokerRunsNoRepoHooks(t *testing.T) {
 		t.Fatalf("exit %d, stderr %q", code, errOut)
 	}
 	assertNothingPlantedRan(t, root, marker)
+}
+
+// A link in place of a repo file must not get the linked text printed.
+// Short names: the test broker's socket path holds them and is capped.
+func TestGHFetchLinks(t *testing.T) {
+	const hidden = "STANDIN-SECRET"
+	for label, name := range map[string]string{"shallow": "shallow", "refs": "packed-refs", "grafts": "info/grafts", "alts": "objects/info/alternates"} {
+		check := func(t *testing.T, root string, o *fetchOrigin) {
+			t.Helper()
+			o.advance("main")
+			if code, _, errOut := runFetchCLI(t, "main"); code != 0 {
+				t.Fatalf("first fetch: exit %d, stderr %q", code, errOut)
+			}
+			secret := filepath.Join(t.TempDir(), "secret")
+			if err := os.WriteFile(secret, []byte(hidden+" one\n"+hidden+" two\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(root, ".git", filepath.FromSlash(name))
+			if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			_ = os.Remove(link)
+			if err := os.Symlink(secret, link); err != nil {
+				t.Fatal(err)
+			}
+			o.advance("main")
+			for _, branches := range [][]string{{"main"}, {"absent"}} {
+				code, out, errOut := runFetchCLI(t, branches...)
+				if strings.Contains(out+errOut, hidden) {
+					t.Fatalf("%q (exit %d) printed the linked file: stdout %q, stderr %q", branches, code, out, errOut)
+				}
+			}
+		}
+		t.Run("app/"+label, func(t *testing.T) {
+			root, _, o := appFetchProject(t)
+			check(t, root, o)
+		})
+		t.Run("broker/"+label, func(t *testing.T) {
+			root, o := brokerFetchProject(t)
+			check(t, root, o)
+		})
+	}
+}
+
+// Without a broker the throwaway repo takes a copy of the shallow file,
+// so only a plain file of object ids is read.
+func TestReadShallow(t *testing.T) {
+	dir := t.TempDir()
+	ids := strings.Repeat("a1", 20) + "\n" + strings.Repeat("b2", 32) + "\n"
+	write := func(name, body string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	good := write("good", ids)
+	if b, err := readShallow(good); err != nil || string(b) != ids {
+		t.Fatalf("ids: %q, %v", b, err)
+	}
+	if b, err := readShallow(filepath.Join(dir, "none")); err != nil || b != nil {
+		t.Fatalf("absent: %q, %v", b, err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(good, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{
+		link,
+		dir,
+		write("text", "STANDIN-SECRET\n"),
+		write("tail", ids+"STANDIN-SECRET\n"),
+		write("short", "a1b2\n"),
+		write("huge", strings.Repeat(ids, maxShallow/len(ids)+1)),
+	} {
+		b, err := readShallow(path)
+		if err == nil || b != nil || strings.Contains(err.Error(), "STANDIN") {
+			t.Errorf("%s: %d bytes, %v", filepath.Base(path), len(b), err)
+		}
+	}
 }
 
 // Without a broker the token goes to https on the app's host and

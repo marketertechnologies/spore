@@ -212,6 +212,7 @@ func SetRef(dir, ref, sha string) error {
 
 // gitNoHooks runs one local git command in dir with hooks off and no
 // lazy fetch, which would contact a remote the repo's config names.
+// git's stderr is not returned, as it can quote the repo's files.
 func gitNoHooks(dir string, args ...string) (string, error) {
 	env, err := HooksOff(dir, append(os.Environ(), "GIT_NO_LAZY_FETCH=1"))
 	if err != nil {
@@ -219,10 +220,10 @@ func gitNoHooks(dir string, args ...string) (string, error) {
 	}
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
 	cmd.Env = env
-	var out, errb bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errb
+	var out bytes.Buffer
+	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("git %s: %v: %s", args[0], err, strings.TrimSpace(errb.String()))
+		return "", fmt.Errorf("git %s: %w (git's message is withheld; run git in %s to see what is wrong)", args[0], err, dir)
 	}
 	return strings.TrimSpace(out.String()), nil
 }
