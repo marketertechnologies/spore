@@ -100,6 +100,10 @@ func assertCodexBlock(t *testing.T, code int, stderr, want string) {
 }
 
 func TestCoordinatorTokenMonitorCodexStopBlocks(t *testing.T) {
+	// A host with raised caps exports these into every pane.
+	for _, k := range []string{"SPORE_COORDINATOR_TOKEN_SOFT", "SPORE_COORDINATOR_TOKEN_WRAP", "SPORE_COORDINATOR_TOKEN_FORCE"} {
+		t.Setenv(k, "")
+	}
 	state := t.TempDir()
 	t.Setenv("SPORE_COORDINATOR_STATE_DIR", state)
 	t.Setenv("SPORE_TASK_INBOX", filepath.Join(state, "proj", "inbox"))
