@@ -238,7 +238,7 @@ let
   };
 in
 {
-  imports = [ ./spore-fleet-claude.nix ./spore-fleet-secrets.nix ./spore-fleet-tmux.nix ];
+  imports = [ ./spore-fleet-claude.nix ./spore-fleet-secrets.nix ./spore-fleet-tmux.nix ./spore-fleet-presence-notify.nix ];
 
   options.services.spore-fleet = {
     enable = lib.mkEnableOption "spore fleet reconciler (systemd-user)";

@@ -46,6 +46,7 @@ const (
 	Redaction          = "redaction"
 	LimitResumeSched   = "limit.resume.scheduled"
 	LimitResumeFired   = "limit.resume.fired"
+	InboxWake          = "inbox.wake"
 )
 
 // FileName is the ledger's name inside the project state dir.
@@ -257,44 +258,55 @@ func Projects() ([]string, error) {
 // Read returns project's events at or after since, oldest first,
 // across both generations. Lines that fail to parse are skipped.
 func Read(project string, since time.Time) ([]Event, error) {
-	path, err := Path(project)
-	if err != nil {
-		return nil, err
-	}
-	var out []Event
-	for _, p := range []string{path + ".1", path} {
-		evs, err := readFile(p, since)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, evs...)
-	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].TS.Before(out[j].TS) })
-	return out, nil
+	out, _, err := ReadCounted(project, since)
+	return out, err
 }
 
-func readFile(path string, since time.Time) ([]Event, error) {
+// ReadCounted is Read that also counts the lines it skipped as
+// unparseable, so a damaged ledger can be told from a quiet one.
+func ReadCounted(project string, since time.Time) ([]Event, int, error) {
+	path, err := Path(project)
+	if err != nil {
+		return nil, 0, err
+	}
+	var out []Event
+	skipped := 0
+	for _, p := range []string{path + ".1", path} {
+		evs, bad, err := readFile(p, since)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, evs...)
+		skipped += bad
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].TS.Before(out[j].TS) })
+	return out, skipped, nil
+}
+
+func readFile(path string, since time.Time) ([]Event, int, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil
+			return nil, 0, nil
 		}
-		return nil, err
+		return nil, 0, err
 	}
 	defer f.Close()
 	var out []Event
+	bad := 0
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64*1024), 1<<20)
 	for sc.Scan() {
 		var e Event
 		if json.Unmarshal(sc.Bytes(), &e) != nil || e.Kind == "" {
+			bad++
 			continue
 		}
 		if !e.TS.Before(since) {
 			out = append(out, e)
 		}
 	}
-	return out, sc.Err()
+	return out, bad, sc.Err()
 }
 
 func lock(path string) (func(), error) {

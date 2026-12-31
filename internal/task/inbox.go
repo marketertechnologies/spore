@@ -25,15 +25,24 @@ func Tell(slug, msg string) error {
 // TellDir is Tell against an explicit inbox dir, for callers that
 // read the inbox from a session env rather than the cwd project.
 func TellDir(dir, slug, msg string) error {
+	_, err := TellFrom(dir, slug, "", msg)
+	return err
+}
+
+// TellFrom is TellDir for a sender other than `spore task tell`: the
+// envelope names source. It returns the published file name, by which
+// the sender can follow the message through the inbox.
+func TellFrom(dir, slug, source, msg string) (string, error) {
 	now := time.Now()
 	payload := struct {
-		Slug string `json:"slug"`
-		TS   string `json:"ts"`
-		Msg  string `json:"msg"`
-	}{Slug: slug, TS: now.UTC().Format(time.RFC3339), Msg: msg}
+		Slug   string `json:"slug"`
+		TS     string `json:"ts"`
+		Source string `json:"source,omitempty"`
+		Msg    string `json:"msg"`
+	}{Slug: slug, TS: now.UTC().Format(time.RFC3339), Source: source, Msg: msg}
 	b, err := json.Marshal(payload)
 	if err != nil {
-		return err
+		return "", err
 	}
 	return writeUniqueInboxFile(dir, now.UnixNano(), b)
 }
@@ -53,26 +62,26 @@ var linkFile = os.Link
 // link fails with EEXIST instead of clobbering a colliding message. On
 // a filesystem without hard links it falls back to renaming onto a name
 // that was free a moment ago, which only a same-stamp writer can race.
-func writeUniqueInboxFile(dir string, stamp int64, body []byte) error {
+func writeUniqueInboxFile(dir string, stamp int64, body []byte) (string, error) {
 	tmpDir := filepath.Join(dir, ".tmp")
 	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
-		return err
+		return "", err
 	}
 	tmp, err := os.CreateTemp(tmpDir, fmt.Sprintf("%d-*.json", stamp))
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer os.Remove(tmp.Name())
 	if err := tmp.Chmod(0o644); err != nil {
 		_ = tmp.Close()
-		return err
+		return "", err
 	}
 	if _, err := tmp.Write(body); err != nil {
 		_ = tmp.Close()
-		return err
+		return "", err
 	}
 	if err := tmp.Close(); err != nil {
-		return err
+		return "", err
 	}
 	for n := 0; n < 1000; n++ {
 		name := fmt.Sprintf("%d.json", stamp)
@@ -85,12 +94,12 @@ func writeUniqueInboxFile(dir string, stamp int64, body []byte) error {
 			continue
 		}
 		if err == nil {
-			return nil
+			return name, nil
 		}
 		if _, serr := os.Lstat(final); !os.IsNotExist(serr) {
 			continue
 		}
-		return os.Rename(tmp.Name(), final)
+		return name, os.Rename(tmp.Name(), final)
 	}
-	return fmt.Errorf("inbox: no free message filename for stamp %d", stamp)
+	return "", fmt.Errorf("inbox: no free message filename for stamp %d", stamp)
 }

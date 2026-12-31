@@ -1,6 +1,7 @@
 package fleet
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -47,22 +48,36 @@ type authStatus struct {
 	LoginExpiresAt json.RawMessage `json:"loginExpiresAt"`
 }
 
-func (a authStatus) expired(now time.Time) bool {
+// expiry is when the login ends; false for an API key or an unknown
+// shape.
+func (a authStatus) expiry() (time.Time, bool) {
 	raw := strings.TrimSpace(string(a.LoginExpiresAt))
 	if raw == "" || raw == "null" {
-		return false
+		return time.Time{}, false
 	}
 	if ms, err := strconv.ParseInt(raw, 10, 64); err == nil {
-		return ms > 0 && time.UnixMilli(ms).Before(now)
+		if ms <= 0 {
+			return time.Time{}, false
+		}
+		return time.UnixMilli(ms), true
 	}
 	var str string
 	if json.Unmarshal(a.LoginExpiresAt, &str) == nil {
 		if t, err := time.Parse(time.RFC3339, str); err == nil {
-			return t.Before(now)
+			return t, true
 		}
 	}
-	return false
+	return time.Time{}, false
 }
+
+func (a authStatus) expired(now time.Time) bool {
+	t, ok := a.expiry()
+	return ok && t.Before(now)
+}
+
+// authStatusTimeout bounds `claude auth status`: an unattended caller
+// (the phone alert oneshot) must not hang on it.
+const authStatusTimeout = 30 * time.Second
 
 // claudeAuthStatus asks Claude Code itself; it prints no tokens. ok is
 // false when the CLI is missing or its output does not parse (the exit
@@ -70,7 +85,10 @@ func (a authStatus) expired(now time.Time) bool {
 // nudge then goes ahead. SPORE_* and WT_* are stripped so nothing
 // spore-related starts from it.
 func claudeAuthStatus() (authStatus, bool) {
-	cmd := exec.Command("claude", "auth", "status", "--json")
+	ctx, cancel := context.WithTimeout(context.Background(), authStatusTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "claude", "auth", "status", "--json")
+	cmd.WaitDelay = time.Second
 	for _, kv := range os.Environ() {
 		if !strings.HasPrefix(kv, "SPORE_") && !strings.HasPrefix(kv, "WT_") {
 			cmd.Env = append(cmd.Env, kv)

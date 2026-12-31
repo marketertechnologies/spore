@@ -54,6 +54,7 @@ Commands:
   doctor     Drift checks (binary, managed settings, Claude Code, units, secrets).
   sandbox    Claude Code sandbox settings for spore panes (settings, prepare).
   secrets    Use project secrets through the secrets broker without reading them.
+  presence   Reach and be reached by a host you are away from (spore presence help).
 `
 
 const lintUsage = `spore lint - run portable lints over the working tree
@@ -242,6 +243,8 @@ func main() {
 		os.Exit(runSandbox(args))
 	case "secrets":
 		os.Exit(runSecrets(args))
+	case "presence":
+		os.Exit(runPresence(args))
 	default:
 		fmt.Fprintf(os.Stderr, "spore: unknown command %q\n\n%s", cmd, usage)
 		os.Exit(2)
