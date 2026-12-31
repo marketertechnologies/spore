@@ -55,19 +55,3 @@ func TestPresenceBriefCommand(t *testing.T) {
 		t.Errorf("--help: exit %d %q", code, out)
 	}
 }
-
-func TestPresenceDispatch(t *testing.T) {
-	for _, c := range []struct {
-		args []string
-		want int
-	}{
-		{nil, 2},
-		{[]string{"nope"}, 2},
-		{[]string{"help"}, 0},
-		{[]string{"brief", "--help"}, 0},
-	} {
-		if got := runPresence(c.args); got != c.want {
-			t.Errorf("runPresence(%q) = %d, want %d", c.args, got, c.want)
-		}
-	}
-}

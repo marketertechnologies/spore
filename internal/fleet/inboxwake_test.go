@@ -186,8 +186,6 @@ func TestInboxWake_GhostTextIsAnEmptyBox(t *testing.T) {
 	}
 }
 
-// The wake limit's banner is not required, and a reply that talks
-// about limits is not a usage-limit banner.
 // A named session draws its name into the box's upper rule.
 func TestInboxWake_NamedSessionBox(t *testing.T) {
 	for name, top := range map[string]string{
@@ -206,6 +204,8 @@ func TestInboxWake_NamedSessionBox(t *testing.T) {
 	}
 }
 
+// The wake limit's banner is not required, and a reply that talks
+// about limits is not a usage-limit banner.
 func TestInboxWake_ProseAboutLimitsDoesNotBlock(t *testing.T) {
 	root, s := wakeFixture(t)
 	s.screens[coordSession] = []string{boxScreen("● The usage limit resets at 3pm; the workers resume then.\n\n"+
