@@ -129,13 +129,45 @@ func Fetch(project, dir, branch string, timeout time.Duration) error {
 		return err
 	}
 	tmp.Close()
-	cmd := exec.Command("git", "-C", dir, "fetch", "--quiet", "--no-tags", tmp.Name(), "+"+ref+":"+ref)
-	var errb bytes.Buffer
-	cmd.Stderr = &errb
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("git fetch bundle: %v: %s", err, strings.TrimSpace(errb.String()))
+	// Not `git fetch <bundle>`: that reads the repo's fetch.* and
+	// submodule settings and can run programs they name.
+	out, err := gitNoHooks(dir, "bundle", "unbundle", tmp.Name())
+	if err != nil {
+		return err
 	}
-	return nil
+	for _, line := range strings.Split(out, "\n") {
+		if tip, name, ok := strings.Cut(line, " "); ok && name == ref {
+			return SetRef(dir, ref, tip)
+		}
+	}
+	return fmt.Errorf("secrets broker: fetch bundle lacks %s", ref)
+}
+
+// NoHooks are the git options that keep a repo's hooks, file or config
+// ones, from running on a ref update.
+func NoHooks() []string {
+	return []string{"-c", "core.hooksPath=/dev/null", "-c", "hook.reference-transaction.enabled=false"}
+}
+
+// SetRef points ref in the repo at dir at sha. spore gh runs outside
+// the agent sandbox, so no hook of the repo may run, and --no-deref
+// keeps a symref from carrying the write to another ref.
+func SetRef(dir, ref, sha string) error {
+	_, err := gitNoHooks(dir, "update-ref", "--no-deref", ref, sha)
+	return err
+}
+
+// gitNoHooks runs one local git command in dir with hooks off and no
+// lazy fetch, which would contact a remote the repo's config names.
+func gitNoHooks(dir string, args ...string) (string, error) {
+	cmd := exec.Command("git", append(append([]string{"-C", dir}, NoHooks()...), args...)...)
+	cmd.Env = append(os.Environ(), "GIT_NO_LAZY_FETCH=1")
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("git %s: %v: %s", args[0], err, strings.TrimSpace(errb.String()))
+	}
+	return strings.TrimSpace(out.String()), nil
 }
 
 // GHRaw runs one gh call through the broker and returns its response

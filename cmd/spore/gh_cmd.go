@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -46,7 +47,9 @@ Subcommands:
            is at; there is no bare force.
   fetch    Update origin/<branch> in the cwd repo (worktrees too) from
            origin as the app, e.g. spore gh fetch development before a
-           rebase. Tags and other branches are not fetched.
+           rebase. Tags and other branches are not fetched, and the
+           repo's hooks do not run. Branches are fetched in order; the
+           first that fails stops the rest.
   config   Print the host-side github.toml
            ($XDG_STATE_HOME/spore/<project>/github.toml, 0600). --set
            writes a key (repeatable); an empty value deletes it. Keys:
@@ -171,7 +174,7 @@ func runGHConfig(args []string) error {
 
 // errBrokered refuses token and exec on a host whose App key is held
 // by the secrets broker.
-var errBrokered = errors.New("the GitHub App key is held by the secrets broker on this host: push and act on PRs with the pr, api and push subcommands, which go through it (docs/secrets.md)")
+var errBrokered = errors.New("the GitHub App key is held by the secrets broker on this host: fetch, push and act on PRs with the fetch, push, pr and api subcommands, which go through it (docs/secrets.md)")
 
 func runGHToken(args []string) error {
 	if len(args) > 0 {
@@ -547,8 +550,7 @@ func runGHFetch(args []string) (int, error) {
 		return 2, errors.New(ghFetchUsage)
 	}
 	for _, b := range args {
-		if strings.HasPrefix(b, "-") || strings.HasPrefix(b, "+") || strings.Contains(b, ":") ||
-			exec.Command("git", "check-ref-format", "--branch", b).Run() != nil {
+		if !plainBranch(b) {
 			return 2, fmt.Errorf("bad branch %q: name a branch on origin; %s", b, ghFetchUsage)
 		}
 	}
@@ -557,32 +559,134 @@ func runGHFetch(args []string) (int, error) {
 		return 0, fmt.Errorf("not inside a git repo")
 	}
 	dir := strings.TrimSpace(string(out))
-	if !secrets.Available() {
-		gitArgs := []string{"git", "-C", dir, "fetch", "--no-tags", "origin"}
-		for _, b := range args {
-			gitArgs = append(gitArgs, "+refs/heads/"+b+":refs/remotes/origin/"+b)
+	var fetch func(branch string) error
+	if secrets.Available() {
+		root, err := ghProjectRoot()
+		if err != nil {
+			return 0, err
 		}
-		return runGHExec(gitArgs)
+		if dirRoot, err := task.MainRepoRoot(dir); err != nil || !sameDir(dirRoot, root) {
+			return 0, fmt.Errorf("the cwd repo %s is not the project %s ($SPORE_PROJECT_ROOT): the broker fetches that project's repo", dir, root)
+		}
+		name, err := task.ProjectName(root)
+		if err != nil {
+			return 0, err
+		}
+		fetch = func(b string) error { return secrets.Fetch(name, dir, b, ghBrokerTimeout) }
+	} else {
+		app, cleanup, err := appFetcher(dir)
+		if err != nil {
+			return 0, err
+		}
+		defer cleanup()
+		fetch = app
 	}
-	root, err := ghProjectRoot()
-	if err != nil {
-		return 0, err
-	}
-	if dirRoot, err := task.MainRepoRoot(dir); err != nil || !sameDir(dirRoot, root) {
-		return 0, fmt.Errorf("the cwd repo %s is not the project %s ($SPORE_PROJECT_ROOT): the broker fetches that project's repo", dir, root)
-	}
-	name, err := task.ProjectName(root)
-	if err != nil {
-		return 0, err
-	}
+	// One branch at a time, so a missing one keeps those before it.
 	for _, b := range args {
-		if err := secrets.Fetch(name, dir, b, ghBrokerTimeout); err != nil {
+		if err := fetch(b); err != nil {
 			return 0, fmt.Errorf("fetch %s: %w", b, err)
 		}
 		sha, _ := exec.Command("git", "-C", dir, "rev-parse", "--short=12", "refs/remotes/origin/"+b).Output()
 		fmt.Printf("origin/%s at %s\n", b, strings.TrimSpace(string(sha)))
 	}
 	return 0, nil
+}
+
+// plainBranch reports whether b is a branch name as written. git
+// --branch refuses HEAD, options and refspecs, and expands @{-N} into
+// some other name.
+func plainBranch(b string) bool {
+	out, err := exec.Command("git", "check-ref-format", "--branch", b).Output()
+	return err == nil && strings.TrimSpace(string(out)) == b && !strings.HasPrefix(b, "+")
+}
+
+// fetchTmpRoot holds the throwaway fetch repo. Not $TMPDIR: the caller
+// sets that, and it can be writable from inside the sandbox, where the
+// repo's config could then be rewritten. A var for tests.
+var fetchTmpRoot = "/tmp"
+
+// appFetcher is the fetch without a broker. git talks to origin from a
+// throwaway bare repo that writes into dir's object store, so neither
+// dir's config nor its hooks, which an agent may write, are in play
+// while the App token is in the environment. The token goes only to an
+// https origin on the app's own host.
+func appFetcher(dir string) (func(branch string) error, func(), error) {
+	read := func(args ...string) (string, error) {
+		out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).Output()
+		return strings.TrimSpace(string(out)), err
+	}
+	raw, err := read("config", "--get", "remote.origin.url")
+	if err != nil {
+		return nil, nil, fmt.Errorf("no origin remote in %s", dir)
+	}
+	if err := ghapp.CheckHTTPSRemote(raw); err != nil {
+		return nil, nil, err
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, nil, fmt.Errorf("origin url: %w", err)
+	}
+	// Rebuilt, so git sees the host that was checked and no userinfo.
+	origin := (&url.URL{Scheme: "https", Host: u.Host, Path: u.Path}).String()
+	root, err := ghProjectRoot()
+	if err != nil {
+		return nil, nil, err
+	}
+	env, err := ghapp.FetchEnv(context.Background(), root, origin, os.Environ())
+	switch {
+	case errors.Is(err, task.ErrNoFetchAuth):
+		return nil, nil, fmt.Errorf("no GitHub App credentials for %s: set them up (spore gh config), and origin must be on the app's host", origin)
+	case err != nil && os.Getenv("SANDBOX_RUNTIME") == "1":
+		return nil, nil, fmt.Errorf("%w\n%s", err, errSandboxedKey)
+	case err != nil:
+		return nil, nil, err
+	}
+	objects, err := read("rev-parse", "--path-format=absolute", "--git-path", "objects")
+	if err != nil {
+		return nil, nil, fmt.Errorf("object store of %s: %w", dir, err)
+	}
+	tmp, err := os.MkdirTemp(fetchTmpRoot, "spore-gh-fetch-")
+	if err != nil {
+		return nil, nil, err
+	}
+	cleanup := func() { os.RemoveAll(tmp) }
+	if out, err := exec.Command("git", "init", "--quiet", "--bare", tmp).CombinedOutput(); err != nil {
+		cleanup()
+		return nil, nil, fmt.Errorf("git init: %v: %s", err, out)
+	}
+	env = append(env, "GIT_DIR="+tmp, "GIT_OBJECT_DIRECTORY="+objects, "GIT_TERMINAL_PROMPT=0")
+	run := func(stdin string, args ...string) (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), ghBrokerTimeout)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "git", append(secrets.NoHooks(), args...)...)
+		cmd.Env, cmd.WaitDelay = env, 2*time.Second
+		cmd.Stdin = strings.NewReader(stdin)
+		var out, errb bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &errb
+		if err := cmd.Run(); err != nil {
+			return "", fmt.Errorf("git %s: %v: %s", args[0], err, strings.TrimSpace(errb.String()))
+		}
+		return strings.TrimSpace(out.String()), nil
+	}
+	// The tips origin is known to have, so only new objects travel. A
+	// failure here only makes the fetch larger.
+	if haves, err := read("for-each-ref", "--format=create %(refname) %(objectname)", "refs/remotes/origin"); err == nil && haves != "" {
+		_, _ = run(haves+"\n", "update-ref", "--stdin")
+	}
+	fetch := func(b string) error {
+		ref := "refs/remotes/origin/" + b
+		// No auto maintenance: it would prune dir's objects, which this
+		// repo's refs do not reach.
+		if _, err := run("", "fetch", "--quiet", "--no-tags", "--no-auto-maintenance", "--no-recurse-submodules", origin, "+refs/heads/"+b+":"+ref); err != nil {
+			return err
+		}
+		sha, err := run("", "rev-parse", "--verify", ref)
+		if err != nil {
+			return err
+		}
+		return secrets.SetRef(dir, ref, sha)
+	}
+	return fetch, cleanup, nil
 }
 
 // brokerFetch is task.BrokerFetch: the base fetch through the secrets

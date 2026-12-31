@@ -118,7 +118,7 @@ func ghOutsideSandbox(cmd string) string {
 				prog = filepath.Base(strings.Trim(args[0], `"'`))
 			}
 			if prog != "git" && prog != "gh" {
-				return "spore gh exec runs outside the Claude Code sandbox with the GitHub App token: wrap only git or gh, or use spore gh pr|api|push"
+				return "spore gh exec runs outside the Claude Code sandbox with the GitHub App token: wrap only git or gh, or use spore gh pr|api|push|fetch"
 			}
 		case "config":
 			if strings.Contains(m[1], "--set") {
@@ -126,7 +126,7 @@ func ghOutsideSandbox(cmd string) string {
 			}
 		case "pr", "api", "push", "fetch", "", "help", "-h", "--help":
 		default:
-			return "spore gh " + sub + " runs outside the Claude Code sandbox: use spore gh pr|api|push instead of handling the token"
+			return "spore gh " + sub + " runs outside the Claude Code sandbox: use spore gh pr|api|push|fetch instead of handling the token"
 		}
 	}
 	return ""
