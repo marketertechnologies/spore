@@ -237,7 +237,7 @@ func (p *pass) event(project string, e events.Event) {
 			return
 		}
 		if m := p.rec.queued(key); m != nil {
-			m.Ended, m.At = false, p.now
+			m.Text, m.Ended, m.At = text, false, p.now
 			return
 		}
 		p.rec.Outbox = append(p.rec.Outbox, message{Key: key, Kind: kind, Text: text, At: p.now})
@@ -266,7 +266,11 @@ func (p *pass) event(project string, e events.Event) {
 		p.rec.end(finished)
 		forget()
 	case events.TaskDone:
-		queue(finished, KindFinished, textFinished(project, e.Slug))
+		text := textFinished(project, e.Slug)
+		if e.Fields["unmerged_discarded"] != "" {
+			text = textClosedUnmerged(project, e.Slug)
+		}
+		queue(finished, KindFinished, text)
 	case events.RolePhase:
 		switch e.Detail {
 		case string(fleet.PhaseDone):

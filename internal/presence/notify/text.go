@@ -57,6 +57,10 @@ func textFinished(project, slug string) string {
 	return clean(project) + ": finished, " + clean(slug)
 }
 
+func textClosedUnmerged(project, slug string) string {
+	return clean(project) + ": closed with unmerged commits, " + clean(slug)
+}
+
 func textEscalated(project, slug string) string {
 	return clean(project) + ": needs you, " + clean(slug) + " escalated"
 }
