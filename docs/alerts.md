@@ -99,8 +99,10 @@ The notices above end in `tmux display-message` and the coordinator inbox, so no
 | `login` | `spore: logged out of Claude, run /login` | the `login` claim, or `claude auth status --json` |
 | `login-expiry` | `spore: Claude login ends <time>, run /login` | `loginExpiresAt`, 7 and 2 days before |
 | `usage-limit` | `spore: usage limit reached, resets <time>` | the `usage-limit` claim; the time from the resume schedule, when known |
-| `finished` | `<project>: finished, <slug>`, or `closed with unmerged commits, <slug>` after a forced done | `role.phase` done or `task.done`, one message for both |
+| `finished` | `<project>: finished, <slug>`, or `closed with unmerged commits, <slug>` when a forced done comes before the message is sent | `role.phase` done or `task.done`, one message for both |
 | `needs-you` | `<project>: needs you, <slug> escalated` or `keeps crashing`, or `coordinator keeps crashing` | escalation (`role.phase`, `state/escalated-*`), `*.crashloop` events, the `coordinator-crash@<project>` claim |
+
+`finished` is also the text for a role loop that is only ready for review, where `spore presence brief` says `is ready for review`. A forced done after that message sends nothing more, so the phone keeps `finished` while the brief says `closed with unmerged commits`.
 
 The text is a fixed template plus the project, the slug and a parsed time. Event text, code, paths, tokens and email addresses never leave the host; project and slug are cut to 48 characters and scrubbed.
 
