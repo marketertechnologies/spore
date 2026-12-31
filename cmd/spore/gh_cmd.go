@@ -58,7 +58,7 @@ Subcommands:
            api_url.
   token    Print an installation token (cached host-side until ~5 min
            before expiry). For humans: run from an agent session, the
-           token lands in its transcript. Agents use pr, api and push
+           token lands in its transcript. Agents use pr, api, push and fetch
            instead, e.g. spore gh push <branch>.
   exec     Run <cmd> with GH_TOKEN set and a git credential helper
            injected, so gh and git push over https act as the app.
@@ -645,20 +645,28 @@ func appFetcher(dir string) (func(branch string) error, func(), error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("object store of %s: %w", dir, err)
 	}
+	shallow, err := read("rev-parse", "--path-format=absolute", "--git-path", "shallow")
+	if err != nil {
+		return nil, nil, fmt.Errorf("shallow file of %s: %w", dir, err)
+	}
 	tmp, err := os.MkdirTemp(fetchTmpRoot, "spore-gh-fetch-")
 	if err != nil {
 		return nil, nil, err
 	}
 	cleanup := func() { os.RemoveAll(tmp) }
-	if out, err := exec.Command("git", "init", "--quiet", "--bare", tmp).CombinedOutput(); err != nil {
+	if err := initFetchRepo(tmp, origin, shallow, secrets.Incomplete(dir)); err != nil {
 		cleanup()
-		return nil, nil, fmt.Errorf("git init: %v: %s", err, out)
+		return nil, nil, err
 	}
-	env = append(env, "GIT_DIR="+tmp, "GIT_OBJECT_DIRECTORY="+objects, "GIT_TERMINAL_PROMPT=0")
+	env, err = secrets.HooksOff(tmp, append(env, "GIT_DIR="+tmp, "GIT_OBJECT_DIRECTORY="+objects, "GIT_TERMINAL_PROMPT=0"))
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
 	run := func(stdin string, args ...string) (string, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), ghBrokerTimeout)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, "git", append(secrets.NoHooks(), args...)...)
+		cmd := exec.CommandContext(ctx, "git", args...)
 		cmd.Env, cmd.WaitDelay = env, 2*time.Second
 		cmd.Stdin = strings.NewReader(stdin)
 		var out, errb bytes.Buffer
@@ -675,9 +683,7 @@ func appFetcher(dir string) (func(branch string) error, func(), error) {
 	}
 	fetch := func(b string) error {
 		ref := "refs/remotes/origin/" + b
-		// No auto maintenance: it would prune dir's objects, which this
-		// repo's refs do not reach.
-		if _, err := run("", "fetch", "--quiet", "--no-tags", "--no-auto-maintenance", "--no-recurse-submodules", origin, "+refs/heads/"+b+":"+ref); err != nil {
+		if _, err := run("", "fetch", "--quiet", "--no-tags", "--no-auto-maintenance", "--no-recurse-submodules", "origin", "+refs/heads/"+b+":"+ref); err != nil {
 			return err
 		}
 		sha, err := run("", "rev-parse", "--verify", ref)
@@ -687,6 +693,40 @@ func appFetcher(dir string) (func(branch string) error, func(), error) {
 		return secrets.SetRef(dir, ref, sha)
 	}
 	return fetch, cleanup, nil
+}
+
+// initFetchRepo makes the throwaway repo at tmp that fetches origin. It
+// takes over dir's shallow boundary. For an incomplete dir, origin is a
+// promisor here, so git can get a delta base that dir lacks, with the
+// App token and this repo's config.
+func initFetchRepo(tmp, origin, shallow string, incomplete bool) error {
+	if out, err := exec.Command("git", "init", "--quiet", "--bare", tmp).CombinedOutput(); err != nil {
+		return fmt.Errorf("git init: %v: %s", err, out)
+	}
+	b, err := os.ReadFile(shallow)
+	switch {
+	case err == nil:
+		if err := os.WriteFile(filepath.Join(tmp, "shallow"), b, 0o600); err != nil {
+			return err
+		}
+	case !errors.Is(err, os.ErrNotExist):
+		return err
+	}
+	// No auto maintenance in any git started here: it would prune dir's
+	// objects, which this repo's refs do not reach.
+	config := [][2]string{{"remote.origin.url", origin}, {"gc.auto", "0"}, {"maintenance.auto", "false"}}
+	if incomplete {
+		config = append(config,
+			[2]string{"core.repositoryformatversion", "1"},
+			[2]string{"extensions.partialClone", "origin"},
+			[2]string{"remote.origin.promisor", "true"})
+	}
+	for _, kv := range config {
+		if out, err := exec.Command("git", "-C", tmp, "config", kv[0], kv[1]).CombinedOutput(); err != nil {
+			return fmt.Errorf("git config %s: %v: %s", kv[0], err, out)
+		}
+	}
+	return nil
 }
 
 // brokerFetch is task.BrokerFetch: the base fetch through the secrets

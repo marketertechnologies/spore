@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/cgi"
 	"net/http/httptest"
@@ -202,6 +203,71 @@ func TestGHFetchThroughBroker(t *testing.T) {
 	checkFetches(t, root, o)
 }
 
+// incompleteClone leaves root holding origin's main as a clone made
+// with filter would: enough commits and trees, not every object.
+func incompleteClone(t *testing.T, root string, o *fetchOrigin, filter string) {
+	t.Helper()
+	url := strings.TrimSpace(gitOut(t, root, "config", "--get", "remote.origin.url"))
+	gitOut(t, o.bare, "config", "uploadpack.allowFilter", "true")
+	gitOut(t, root, "remote", "set-url", "origin", "file://"+o.bare)
+	gitOut(t, root, "fetch", "-q", filter, "origin", "+refs/heads/main:refs/remotes/origin/main")
+	gitOut(t, root, "remote", "set-url", "origin", url)
+}
+
+// bigFile commits a file large enough that origin sends its next change
+// as a delta against this version.
+func (o *fetchOrigin) bigFile(changed string) string {
+	o.t.Helper()
+	var b strings.Builder
+	for i := range 2000 {
+		fmt.Fprintf(&b, "line %d of a file that only deltas well when it is long\n", i)
+	}
+	gitOut(o.t, o.src, "checkout", "-q", "main")
+	if err := os.WriteFile(filepath.Join(o.src, "big.txt"), []byte(b.String()+changed), 0o644); err != nil {
+		o.t.Fatal(err)
+	}
+	gitOut(o.t, o.src, "add", "-A")
+	gitOut(o.t, o.src, "commit", "-q", "-m", "big")
+	gitOut(o.t, o.src, "push", "-q", "-f", o.bare, "main")
+	return o.tip("main")
+}
+
+// A blobless or shallow clone lacks objects that a thin transfer may
+// lean on.
+func checkIncompleteClone(t *testing.T, root string, o *fetchOrigin, filter string) {
+	t.Helper()
+	o.bigFile("one\n")
+	o.bigFile("two\n")
+	incompleteClone(t, root, o, filter)
+	for _, change := range []string{"three\n", "four\n"} {
+		want := o.bigFile(change)
+		code, _, errOut := runFetchCLI(t, "main")
+		if code != 0 || trackingTip(t, root, "main") != want {
+			t.Fatalf("%s: exit %d, stderr %q", filter, code, errOut)
+		}
+		gitOut(t, root, "fsck", "--connectivity-only")
+		// What a rebase onto it reads is there without another fetch.
+		cmd := exec.Command("git", "-C", root, "cat-file", "-e", want+":big.txt")
+		cmd.Env = append(os.Environ(), "GIT_NO_LAZY_FETCH=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: new content absent: %v %s", filter, err, out)
+		}
+	}
+}
+
+func TestGHFetchIncompleteClone(t *testing.T) {
+	for _, filter := range []string{"--filter=blob:none", "--depth=1"} {
+		t.Run("app"+filter, func(t *testing.T) {
+			root, _, o := appFetchProject(t)
+			checkIncompleteClone(t, root, o, filter)
+		})
+		t.Run("broker"+filter, func(t *testing.T) {
+			root, o := brokerFetchProject(t)
+			checkIncompleteClone(t, root, o, filter)
+		})
+	}
+}
+
 // plantHostile writes every hook and program setting in dir's repo that
 // a fetch or ref update could reach. Each one that runs writes to the
 // returned file.
@@ -227,6 +293,8 @@ func plantHostile(t *testing.T, dir, originURL, evilURL string) (marker string) 
 		{"core.hooksPath", hooks},
 		{"hook.planted.command", prog("config-hook")},
 		{"hook.planted.event", "reference-transaction"},
+		{"hook.a=b.command", prog("config-hook-with-equals")},
+		{"hook.a=b.event", "reference-transaction"},
 		{"core.fsmonitor", prog("fsmonitor")},
 		{"core.alternateRefsCommand", prog("alternate-refs")},
 		{"core.askPass", prog("askpass")},
